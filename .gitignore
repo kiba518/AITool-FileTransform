@@ -1,0 +1,53 @@
+# ---------- .NET 构建产物 ----------
+[Bb]in/
+[Oo]bj/
+[Pp]ublish/
+artifacts/
+*.pdb
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+
+# ---------- 测试与覆盖率产物 ----------
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+coverage*.json
+coverage*.xml
+coverage*.cobertura.xml
+*.VisualState.xml
+
+# ---------- Visual Studio / Rider / VS Code ----------
+.vs/
+.idea/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.csproj.user
+*.DotSettings.user
+*.sln.iml
+*.cache
+
+# ---------- 本工具（ZCode）的本地会话与计划文件 ----------
+.zcode/
+
+# ---------- 操作系统与临时文件 ----------
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+*.log
+
+# ---------- 本地环境 / 密钥 ----------
+.env
+.env.local
+*.pfx
+*.snk
