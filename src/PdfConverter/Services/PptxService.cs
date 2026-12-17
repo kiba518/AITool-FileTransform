@@ -16,6 +16,7 @@ public static class PptxService
         try
         {
             var (document, slides) = LoadSelected(inputPath, options.PageRange, ct);
+            outcome.Warnings.AddRange(document.Warnings);
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
             PptPdfRenderer.Render(document, slides, outputPath, ct, new InlineProgress(p => percent?.Report(10 + p * 8 / 10)));
             outcome.OutputFiles.Add(outputPath);
@@ -40,6 +41,7 @@ public static class PptxService
         try
         {
             var (document, slides) = LoadSelected(inputPath, options.PageRange, ct);
+            outcome.Warnings.AddRange(document.Warnings);
             Directory.CreateDirectory(options.OutputDirectory);
             string baseName = Path.GetFileNameWithoutExtension(inputPath);
 
@@ -96,6 +98,7 @@ public static class PptxService
         try
         {
             var (document, slides) = LoadSelected(inputPath, options.PageRange, ct);
+            outcome.Warnings.AddRange(document.Warnings);
             var sb = new StringBuilder();
             bool anyText = false;
 
@@ -146,6 +149,7 @@ public static class PptxService
         try
         {
             var (document, slides) = LoadSelected(inputPath, options.PageRange, ct);
+            outcome.Warnings.AddRange(document.Warnings);
             Directory.CreateDirectory(options.OutputDirectory);
 
             tempPdf = Path.Combine(Path.GetTempPath(), "PptHtml_" + Guid.NewGuid().ToString("N") + ".pdf");
@@ -219,6 +223,7 @@ public static class PptxService
         try
         {
             var (document, slides) = LoadSelected(inputPath, options.PageRange, ct);
+            outcome.Warnings.AddRange(document.Warnings);
             Directory.CreateDirectory(options.OutputDirectory);
             string outPath = OutputPathHelper.GetUniquePath(
                 options.OutputDirectory,
@@ -306,6 +311,16 @@ public static class PptxService
                                 heading ? 100 : 60));
                             hasContent = true;
                         }
+                    }
+
+                    foreach (PptShape pictureShape in slide.Shapes.Where(s => s.Kind == PptShapeKind.Picture && s.ImageBytes is { Length: > 0 }))
+                    {
+                        using SKBitmap? bmp = SKBitmap.Decode(pictureShape.ImageBytes);
+                        if (bmp is null)
+                            continue;
+                        imageCounter++;
+                        PdfTextService.AddImageParagraph(body, mainPart, pictureShape.ImageBytes!, bmp.Width, bmp.Height, imageCounter);
+                        hasContent = true;
                     }
 
                     if (slide.Notes.Count > 0)

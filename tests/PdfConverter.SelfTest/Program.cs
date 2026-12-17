@@ -7,6 +7,8 @@ using PdfConverter.Services;
 using SkiaSharp;
 using UglyToad.PdfPig;
 using W = DocumentFormat.OpenXml.Wordprocessing;
+using A = DocumentFormat.OpenXml.Drawing;
+using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
 
 namespace PdfConverter.SelfTest;
 
@@ -88,7 +90,9 @@ internal static class Program
             "1. 有序一\n2. 有序二\n\n" +
             "> 引用内容\n\n" +
             "```csharp\nConsole.WriteLine(\"hello\");\n```\n\n" +
-            "---\n\n结尾段落。\n",
+            "---\n\n结尾段落。\n\n" +
+            "行内样式：**粗体词**、*斜体词*、`code` 与 [链接文字](https://example.com)。\n\n" +
+            "| 项目 | 数量 |\n| --- | --- |\n| 苹果 | 12 |\n| 香蕉 | 30 |\n",
             new UTF8Encoding(false));
 
         string htmlPath = Path.Combine(inputDir, "sample.html");
@@ -104,7 +108,7 @@ internal static class Program
         CreateImage(jpg1, 500, 700, SKEncodedImageFormat.Jpeg, "Image 2");
 
         string docxPath = Path.Combine(inputDir, "sample.docx");
-        CreateDocx(docxPath);
+        CreateDocx(docxPath, png1);
 
         string pptxPath = Path.Combine(inputDir, "sample.pptx");
         PptxTestHelper.CreatePptx(pptxPath, png1, jpg1);
@@ -143,6 +147,9 @@ internal static class Program
         string mdText = ExtractPdfText(mdPdf);
         Check("Markdown转PDF含标题与代码", mdText.Contains("测试文档标题") && mdText.Contains("hello") && mdText.Contains("加粗") && mdText.Contains("example.com"),
             "实际文本片段: " + Truncate(mdText));
+        Check("Markdown转PDF支持行内样式与表格", mdText.Contains("粗体词") && mdText.Contains("斜体词") && mdText.Contains("code") && mdText.Contains("苹果") && mdText.Contains("香蕉"), "实际文本片段: " + Truncate(mdText));
+        using (SKBitmap? mdBmp = SKBitmap.Decode(PdfRenderService.RenderPagePng(mdPdf, 0, 96)))
+            Check("Markdown行内链接颜色渲染", mdBmp != null && PptxTestHelper.HasColorNear(mdBmp, 5, 99, 193, 45));
 
         // ---------------- 图片 → PDF ----------------
         Console.WriteLine();
@@ -166,6 +173,13 @@ internal static class Program
         string docxText = ExtractPdfText(docxPdf);
         Check("Word转PDF含标题/正文/表格", docxText.Contains("Word 标题") && docxText.Contains("加粗段落内容") && docxText.Contains("张三") && docxText.Contains("95"),
             "实际文本片段: " + Truncate(docxText));
+        Check("Word转PDF含彩色文字", docxText.Contains("彩色文字测试"), "实际文本片段: " + Truncate(docxText));
+        using (SKBitmap? docxBmp = SKBitmap.Decode(PdfRenderService.RenderPagePng(docxPdf, 0, 96)))
+        {
+            Check("Word转PDF保留图片", docxBmp != null && PptxTestHelper.HasColorNear(docxBmp, 70, 130, 180, 30));
+            Check("Word转PDF保留文字颜色", docxBmp != null && PptxTestHelper.HasColorNear(docxBmp, 255, 0, 0, 45));
+            Check("Word转PDF保留表格单元格底色", docxBmp != null && PptxTestHelper.HasColorNear(docxBmp, 217, 226, 243, 12));
+        }
 
         string fakeDoc = Path.Combine(inputDir, "old.doc");
         File.WriteAllText(fakeDoc, "fake doc");
@@ -229,6 +243,46 @@ internal static class Program
         }
         scanWarn = string.Join("；", rPdfWordScan.Outcomes.FirstOrDefault()?.Warnings ?? new List<string>());
         Check("扫描页PDF转Word插入图片并提示", rPdfWordScan.SuccessCount == 1 && hasImage && scanWarn.Contains("没有文字层"), "hasImage=" + hasImage + " 提示=" + scanWarn);
+        bool pdfWordHasTable = false;
+        if (File.Exists(wordOut))
+        {
+            using WordprocessingDocument wd = WordprocessingDocument.Open(wordOut, false);
+            pdfWordHasTable = wd.MainDocumentPart?.Document?.Body?.Elements<W.Table>().Any() == true;
+            var pdfWordValidator = new OpenXmlValidator(FileFormatVersions.Office2019);
+            var pdfWordErrors = pdfWordValidator.Validate(wd).ToList();
+            Check("PDF转Word通过OpenXML校验", pdfWordErrors.Count == 0, string.Join("; ", pdfWordErrors.Take(3).Select(e => e.Description)));
+        }
+        Check("PDF转Word重建表格", pdfWordHasTable && wordText.Contains("姓名") && wordText.Contains("张三"), "hasTable=" + pdfWordHasTable);
+
+        string colorPdf = Path.Combine(inputDir, "colored.pdf");
+        using (var colorLayout = new PdfLayout("颜色对齐测试"))
+        {
+            colorLayout.DrawRichParagraph(new[]
+            {
+                new PdfTextSpan { Text = "红色文字测试", FontSize = 16, Bold = true, Color = PdfSharp.Drawing.XColor.FromArgb(255, 0, 0) },
+            }, spaceAfter: 12);
+            colorLayout.DrawRichParagraph(new[]
+            {
+                new PdfTextSpan { Text = "居中标题文字", FontSize = 18, Bold = true, Color = PdfSharp.Drawing.XColor.FromArgb(0, 0, 255) },
+            }, spaceAfter: 12, align: PdfTextAlign.Center);
+            colorLayout.DrawRichParagraph(new[]
+            {
+                new PdfTextSpan { Text = "普通正文内容，用于检测颜色与对齐是否保留到 Word。", FontSize = 11 },
+            }, spaceAfter: 4);
+            colorLayout.Save(colorPdf);
+        }
+        BatchResult rColorWord = RunOp(OperationType.PdfToWord, new[] { colorPdf }, Path.Combine(outputRoot, "PdfToWordColor"));
+        string colorWordOut = rColorWord.AllOutputFiles.FirstOrDefault() ?? "";
+        string colorWordXml = "";
+        if (File.Exists(colorWordOut))
+        {
+            using WordprocessingDocument wd = WordprocessingDocument.Open(colorWordOut, false);
+            colorWordXml = wd.MainDocumentPart?.Document?.OuterXml ?? "";
+        }
+        Check("PDF转Word保留文字颜色", colorWordXml.Contains("FF0000") && colorWordXml.Contains("0000FF"), "片段长度=" + colorWordXml.Length);
+        Check("PDF转Word保留居中对齐", System.Text.RegularExpressions.Regex.IsMatch(colorWordXml, "w:jc[^>]*w:val=\"center\""));
+        string colorWordText = ReadDocxText(colorWordOut);
+        Check("PDF转Word彩色文本内容完整", colorWordText.Contains("红色文字测试") && colorWordText.Contains("居中标题文字") && colorWordText.Contains("普通正文内容"));
 
         // ---------------- PDF → 文本 ----------------
         Console.WriteLine();
@@ -253,6 +307,18 @@ internal static class Program
         Check("PDF转Excel单元格含内容", cells.Count > 0 && allCells.Contains("第一段") && allCells.Contains("测试文本"), "单元格数=" + cells.Count + " 片段=" + Truncate(allCells));
         Check("PDF转Excel按间隙分列", cells.Contains("姓名") && cells.Contains("分数") && cells.Contains("张三") && cells.Contains("95"), "单元格=" + string.Join("|", cells));
         Check("PDF转Excel无重复词", !allCells.Contains("ThisThis") && !allCells.Contains("转换功能。转换功能。"), "片段=" + Truncate(allCells));
+        Dictionary<string, string> cellMap = ReadXlsxCellMap(xlsxOut);
+        int headerRow = cellMap
+            .Where(kv => kv.Key.StartsWith("A", StringComparison.OrdinalIgnoreCase) && kv.Value == "姓名")
+            .Select(kv => int.TryParse(kv.Key[1..], out int rn) ? rn : 0)
+            .FirstOrDefault();
+        Check("PDF转Excel列对齐到A/B列",
+            headerRow > 0 &&
+            cellMap.GetValueOrDefault($"A{headerRow}") == "姓名" &&
+            cellMap.GetValueOrDefault($"B{headerRow}") == "分数" &&
+            cellMap.GetValueOrDefault($"A{headerRow + 1}") == "张三" &&
+            cellMap.GetValueOrDefault($"B{headerRow + 1}") == "95",
+            "headerRow=" + headerRow + " A=" + cellMap.GetValueOrDefault($"A{headerRow}") + " B=" + cellMap.GetValueOrDefault($"B{headerRow}") + " A2=" + cellMap.GetValueOrDefault($"A{headerRow + 1}") + " B2=" + cellMap.GetValueOrDefault($"B{headerRow + 1}"));
 
         // ---------------- PDF → PPT ----------------
         Console.WriteLine();
@@ -276,7 +342,8 @@ internal static class Program
         BatchResult rPdfHtml = RunOp(OperationType.PdfToHtml, new[] { txtPdf }, Path.Combine(outputRoot, "PdfToHtml"));
         string pdfHtmlOut = rPdfHtml.AllOutputFiles.FirstOrDefault() ?? "";
         string htmlContent = File.Exists(pdfHtmlOut) ? File.ReadAllText(pdfHtmlOut) : "";
-        Check("PDF转HTML成功且含内容", rPdfHtml.SuccessCount == 1 && htmlContent.Contains("测试文本") && htmlContent.Contains("<section"), "片段=" + Truncate(htmlContent));
+        Check("PDF转HTML成功且嵌入页面图像", rPdfHtml.SuccessCount == 1 && htmlContent.Contains("data:image/png;base64,") && htmlContent.Contains("<section class=\"page\">") && htmlContent.Contains("第 1 页"), "片段=" + Truncate(htmlContent));
+        Check("PDF转HTML页面数与PDF一致", System.Text.RegularExpressions.Regex.Matches(htmlContent, "<section class=\"page\">").Count == PdfRenderService.GetPageCount(txtPdf));
 
         // ---------------- 合并 PDF ----------------
         Console.WriteLine();
@@ -316,10 +383,12 @@ internal static class Program
         BatchResult rPptPdf = RunOp(OperationType.PptToPdf, new[] { pptxPath }, Path.Combine(outputRoot, "PptToPdf"));
         string pptPdf = rPptPdf.AllOutputFiles.FirstOrDefault() ?? "";
         Check("PPTX转PDF成功", rPptPdf.SuccessCount == 1 && File.Exists(pptPdf) && pptPdf.EndsWith(".pdf"), rPptPdf.Outcomes.FirstOrDefault()?.Error ?? "");
-        Check("PPTX转PDF页数为3", File.Exists(pptPdf) && PdfRenderService.GetPageCount(pptPdf) == 3, "页数=" + (File.Exists(pptPdf) ? PdfRenderService.GetPageCount(pptPdf) : -1));
+        Check("PPTX转PDF页数为4", File.Exists(pptPdf) && PdfRenderService.GetPageCount(pptPdf) == 4, "页数=" + (File.Exists(pptPdf) ? PdfRenderService.GetPageCount(pptPdf) : -1));
         string pptPdfText = ExtractPdfText(pptPdf);
         Check("PPTX转PDF含标题/正文/表格文字", pptPdfText.Contains("季度汇报演示文稿") && pptPdfText.Contains("第一点") && pptPdfText.Contains("张三") && pptPdfText.Contains("95"), "片段=" + Truncate(pptPdfText));
         Check("PPTX转PDF含形状色块文字", pptPdfText.Contains("底部色块"), "片段=" + Truncate(pptPdfText));
+        Check("PPTX转PDF含样式引用形状文字", pptPdfText.Contains("样式引用形状") && pptPdfText.Contains("主题填充与线条"), "片段=" + Truncate(pptPdfText));
+        Check("PPTX转PDF含版式占位符继承内容", pptPdfText.Contains("占位符继承标题") && pptPdfText.Contains("占位符继承正文内容"), "片段=" + Truncate(pptPdfText));
 
         BatchResult rPptPdfRange = RunOp(OperationType.PptToPdf, new[] { pptxPath }, Path.Combine(outputRoot, "PptToPdfRange"), o => o.PageRange = "2-3");
         string pptPdfRange = rPptPdfRange.AllOutputFiles.FirstOrDefault() ?? "";
@@ -339,6 +408,16 @@ internal static class Program
             using SKBitmap? bmp = SKBitmap.Decode(imgFile);
             Check($"PPTX转图片有效: {Path.GetFileName(imgFile)}", bmp != null && bmp.Width > 500 && bmp.Height > 280 && PptxTestHelper.HasNonWhitePixels(bmp));
         }
+        using (SKBitmap? slide1Bmp = SKBitmap.Decode(rPptImg.AllOutputFiles.FirstOrDefault(f => f.EndsWith("sample_第1页.png")) ?? ""))
+            Check("PPTX渲染带主题色与母版装饰", slide1Bmp != null && PptxTestHelper.HasColorNear(slide1Bmp, 0x2E, 0x75, 0xB6, 25));
+
+        BatchResult rPptGradient = RunOp(OperationType.PptToImages, new[] { pptxPath }, Path.Combine(outputRoot, "PptToImagesGradient"), o =>
+        {
+            o.PageRange = "4";
+            o.Dpi = 72;
+        });
+        using (SKBitmap? slide4Bmp = SKBitmap.Decode(rPptGradient.AllOutputFiles.FirstOrDefault() ?? ""))
+            Check("PPTX渐变背景与版式占位符渲染", slide4Bmp != null && PptxTestHelper.TopBottomColorsDiffer(slide4Bmp) && PptxTestHelper.HasNonWhitePixels(slide4Bmp));
 
         BatchResult rPptJpg = RunOp(OperationType.PptToImages, new[] { pptxPath }, Path.Combine(outputRoot, "PptToJpg"), o =>
         {
@@ -356,29 +435,34 @@ internal static class Program
         string pptTxtContent = File.Exists(pptTxtOut) ? File.ReadAllText(pptTxtOut) : "";
         Check("PPTX转文本成功", rPptTxt.SuccessCount == 1 && pptTxtContent.Contains("季度汇报演示文稿") && pptTxtContent.Contains("第一点") && pptTxtContent.Contains("备注：这是演讲者备注"), "片段=" + Truncate(pptTxtContent));
         Check("PPTX转文本含表格与第2页", pptTxtContent.Contains("数据表格页") && pptTxtContent.Contains("姓名\t分数") && pptTxtContent.Contains("张三\t95"), "片段=" + Truncate(pptTxtContent));
+        Check("PPTX转文本含样式形状与继承占位符", pptTxtContent.Contains("样式引用形状") && pptTxtContent.Contains("占位符继承标题"), "片段=" + Truncate(pptTxtContent));
 
         BatchResult rPptWord = RunOp(OperationType.PptToWord, new[] { pptxPath }, Path.Combine(outputRoot, "PptToWord"));
         string pptWordOut = rPptWord.AllOutputFiles.FirstOrDefault() ?? "";
         string pptWordText = ReadDocxText(pptWordOut);
         Check("PPTX转Word成功", rPptWord.SuccessCount == 1 && File.Exists(pptWordOut) && pptWordOut.EndsWith(".docx"), rPptWord.Outcomes.FirstOrDefault()?.Error ?? "");
-        Check("PPTX转Word含标题/正文/表格/备注", pptWordText.Contains("季度汇报演示文稿") && pptWordText.Contains("第一点") && pptWordText.Contains("数据表格页") && pptWordText.Contains("张三") && pptWordText.Contains("备注：这是演讲者备注"), "片段=" + Truncate(pptWordText));
+        Check("PPTX转Word含标题/正文/表格/备注", pptWordText.Contains("季度汇报演示文稿") && pptWordText.Contains("第一点") && pptWordText.Contains("数据表格页") && pptWordText.Contains("张三") && pptWordText.Contains("备注：这是演讲者备注") && pptWordText.Contains("占位符继承标题"), "片段=" + Truncate(pptWordText));
         bool pptWordHasImage = false;
+        int pptWordImageCount = 0;
         if (File.Exists(pptWordOut))
         {
             using WordprocessingDocument wd = WordprocessingDocument.Open(pptWordOut, false);
-            pptWordHasImage = wd.MainDocumentPart?.ImageParts.Any() == true;
+            pptWordImageCount = wd.MainDocumentPart?.ImageParts.Count() ?? 0;
+            pptWordHasImage = pptWordImageCount > 0;
             var wordValidator = new OpenXmlValidator(FileFormatVersions.Office2019);
             var wordErrors = wordValidator.Validate(wd).ToList();
             Check("PPTX转Word通过OpenXML校验", wordErrors.Count == 0, string.Join("; ", wordErrors.Take(3).Select(e => e.Description)));
         }
         string pptWordWarn = string.Join("；", rPptWord.Outcomes.FirstOrDefault()?.Warnings ?? new List<string>());
         Check("PPTX无文字页转Word插入图片并提示", pptWordHasImage && pptWordWarn.Contains("没有文字内容"), "hasImage=" + pptWordHasImage + " 提示=" + pptWordWarn);
+        Check("PPTX转Word保留正文页图片", pptWordImageCount >= 2, "图片数=" + pptWordImageCount);
 
         BatchResult rPptHtml = RunOp(OperationType.PptToHtml, new[] { pptxPath }, Path.Combine(outputRoot, "PptToHtml"));
         string pptHtmlOut = rPptHtml.AllOutputFiles.FirstOrDefault() ?? "";
         string pptHtmlContent = File.Exists(pptHtmlOut) ? File.ReadAllText(pptHtmlOut) : "";
         Check("PPTX转HTML成功且嵌入图片", rPptHtml.SuccessCount == 1 && pptHtmlContent.Contains("data:image/png;base64,") && pptHtmlContent.Contains("第 1 页") && pptHtmlContent.Contains("第 3 页"), rPptHtml.Outcomes.FirstOrDefault()?.Error ?? "");
-        Check("PPTX转HTML包含3张幻灯片", System.Text.RegularExpressions.Regex.Matches(pptHtmlContent, "<section class=\"slide\">").Count == 3);
+        Check("PPTX转HTML包含4张幻灯片", System.Text.RegularExpressions.Regex.Matches(pptHtmlContent, "<section class=\"slide\">").Count == 4);
+        Check("PPTX转HTML含第4页", pptHtmlContent.Contains("第 4 页"));
 
         string fakePpt = Path.Combine(inputDir, "old.ppt");
         File.WriteAllText(fakePpt, "fake ppt");
@@ -500,6 +584,32 @@ internal static class Program
         return result;
     }
 
+    private static Dictionary<string, string> ReadXlsxCellMap(string xlsxPath)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(xlsxPath))
+            return result;
+        try
+        {
+            using SpreadsheetDocument doc = SpreadsheetDocument.Open(xlsxPath, false);
+            WorksheetPart? ws = doc.WorkbookPart?.WorksheetParts.FirstOrDefault();
+            if (ws?.Worksheet is null)
+                return result;
+            foreach (var cell in ws.Worksheet.Descendants<DocumentFormat.OpenXml.Spreadsheet.Cell>())
+            {
+                if (string.IsNullOrEmpty(cell.CellReference?.Value))
+                    continue;
+                string text = cell.InlineString?.Text?.Text ?? cell.CellValue?.Text ?? "";
+                result[cell.CellReference.Value!] = text;
+            }
+        }
+        catch
+        {
+            // 读取失败由断言暴露
+        }
+        return result;
+    }
+
     private static string Truncate(string s) => s.Length <= 100 ? s : s[..100] + "…";
 
     private static void CreateImage(string path, int width, int height, SKEncodedImageFormat format, string text)
@@ -518,7 +628,39 @@ internal static class Program
         File.WriteAllBytes(path, data.ToArray());
     }
 
-    private static void CreateDocx(string path)
+    private static W.Paragraph CreateDocxImageParagraph(MainDocumentPart mainPart, string imagePath)
+    {
+        var imagePart = mainPart.AddImagePart(ImagePartType.Png);
+        using (FileStream fs = File.OpenRead(imagePath))
+            imagePart.FeedData(fs);
+        string relId = mainPart.GetIdOfPart(imagePart);
+        long cx = 4 * 914400;
+        long cy = 3 * 914400;
+        var drawing = new W.Drawing(
+            new DW.Inline(
+                new DW.Extent { Cx = cx, Cy = cy },
+                new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+                new DW.DocProperties { Id = 1U, Name = "DocxImage" },
+                new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+                new A.Graphic(new A.GraphicData(new A.Picture(
+                    new A.NonVisualPictureProperties(
+                        new A.NonVisualDrawingProperties { Id = 0U, Name = "image.png" },
+                        new A.NonVisualPictureDrawingProperties()),
+                    new A.BlipFill(new A.Blip { Embed = relId }, new A.Stretch(new A.FillRectangle())),
+                    new A.ShapeProperties(
+                        new A.Transform2D(new A.Offset { X = 0L, Y = 0L }, new A.Extents { Cx = cx, Cy = cy }),
+                        new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle })))
+                { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" }))
+            {
+                DistanceFromTop = 0U,
+                DistanceFromBottom = 0U,
+                DistanceFromLeft = 0U,
+                DistanceFromRight = 0U,
+            });
+        return new W.Paragraph(new W.Run(drawing));
+    }
+
+    private static void CreateDocx(string path, string imagePath)
     {
         using WordprocessingDocument doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document);
         MainDocumentPart main = doc.AddMainDocumentPart();
@@ -533,10 +675,27 @@ internal static class Program
             new W.Run(new W.RunProperties(new W.Bold()), new W.Text("加粗段落内容")),
             new W.Run(new W.Text("，普通文字部分。"))));
 
+        body.Append(new W.Paragraph(
+            new W.Run(
+                new W.RunProperties(
+                    new W.Color { Val = "FF0000" },
+                    new W.FontSize { Val = "28" }),
+                new W.Text("彩色文字测试：红色段落，用于验证颜色保留。"))));
+
+        body.Append(CreateDocxImageParagraph(main, imagePath));
+
         var table = new W.Table(
+            new W.TableProperties(new W.TableWidth { Width = "0", Type = W.TableWidthUnitValues.Auto }),
+            new W.TableGrid(
+                new W.GridColumn { Width = "3000" },
+                new W.GridColumn { Width = "3000" }),
             new W.TableRow(
-                new W.TableCell(new W.Paragraph(new W.Run(new W.Text("姓名")))),
-                new W.TableCell(new W.Paragraph(new W.Run(new W.Text("分数"))))),
+                new W.TableCell(
+                    new W.TableCellProperties(new W.Shading { Fill = "D9E2F3" }),
+                    new W.Paragraph(new W.Run(new W.Text("姓名")))),
+                new W.TableCell(
+                    new W.TableCellProperties(new W.Shading { Fill = "D9E2F3" }),
+                    new W.Paragraph(new W.Run(new W.Text("分数"))))),
             new W.TableRow(
                 new W.TableCell(new W.Paragraph(new W.Run(new W.Text("张三")))),
                 new W.TableCell(new W.Paragraph(new W.Run(new W.Text("95"))))));

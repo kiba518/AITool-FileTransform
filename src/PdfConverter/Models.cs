@@ -225,6 +225,18 @@ public sealed class BatchResult
 
 public sealed record ConversionProgress(string LogMessage, int OverallPercent);
 
+public readonly record struct RgbColor(byte R, byte G, byte B)
+{
+    public static readonly RgbColor Black = new(0, 0, 0);
+}
+
+public enum PdfLineAlign
+{
+    Left,
+    Center,
+    Right,
+}
+
 public sealed class TextWord
 {
     public string Text { get; set; } = "";
@@ -234,6 +246,7 @@ public sealed class TextWord
     public double Top { get; set; }
     public double FontSize { get; set; }
     public bool IsBold { get; set; }
+    public RgbColor Color { get; set; } = RgbColor.Black;
 }
 
 public sealed class TextLine
@@ -246,6 +259,8 @@ public sealed class TextLine
     public double CenterY { get; set; }
     public double FontSize { get; set; }
     public bool IsBold { get; set; }
+    public RgbColor Color { get; set; } = RgbColor.Black;
+    public PdfLineAlign Align { get; set; } = PdfLineAlign.Left;
     public List<TextWord> Words { get; } = new();
 }
 

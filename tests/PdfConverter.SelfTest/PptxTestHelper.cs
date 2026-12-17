@@ -1,3 +1,4 @@
+using System.Text;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using SkiaSharp;
@@ -9,11 +10,16 @@ namespace PdfConverter.SelfTest;
 /// <summary>生成用于自测的样例 PPTX：标题/项目符号/图片/形状/背景/表格/备注/纯图片页。</summary>
 internal static class PptxTestHelper
 {
-    private static P.ApplicationNonVisualDrawingProperties NvPr(P.PlaceholderValues? phType = null)
+    private static P.ApplicationNonVisualDrawingProperties NvPr(P.PlaceholderValues? phType = null, uint? idx = null)
     {
         var nvPr = new P.ApplicationNonVisualDrawingProperties();
         if (phType is not null)
-            nvPr.Append(new P.PlaceholderShape { Type = phType.Value });
+        {
+            var ph = new P.PlaceholderShape { Type = phType.Value };
+            if (idx.HasValue)
+                ph.Index = idx.Value;
+            nvPr.Append(ph);
+        }
         return nvPr;
     }
 
@@ -115,6 +121,47 @@ internal static class PptxTestHelper
             new A.Graphic(new A.GraphicData(table) { Uri = "http://schemas.openxmlformats.org/drawingml/2006/table" }));
     }
 
+    private static P.Shape MakeStyledShape(uint id, string name, long x, long y, long cx, long cy, string text, int sizeHundredths)
+    {
+        var style = new P.ShapeStyle();
+        var lineRef = new A.LineReference(new A.SchemeColor { Val = A.SchemeColorValues.Accent1 });
+        lineRef.Index = 2U;
+        var fillRef = new A.FillReference(new A.SchemeColor { Val = A.SchemeColorValues.Accent1 });
+        fillRef.Index = 1U;
+        var fontRef = new A.FontReference(new A.SchemeColor { Val = A.SchemeColorValues.Light1 });
+        fontRef.Index = A.FontCollectionIndexValues.Minor;
+        style.Append(lineRef, fillRef, fontRef);
+
+        return new P.Shape(
+            new P.NonVisualShapeProperties(
+                new P.NonVisualDrawingProperties { Id = id, Name = name },
+                new P.NonVisualShapeDrawingProperties(),
+                NvPr()),
+            new P.ShapeProperties(new A.Transform2D(new A.Offset { X = x, Y = y }, new A.Extents { Cx = cx, Cy = cy })),
+            style,
+            MakeTextBody(new A.BodyProperties { Anchor = A.TextAnchoringTypeValues.Center }, MakePara(text, sizeHundredths, true, false)));
+    }
+
+    private static P.Slide MakeGradientSlide(List<OpenXmlElement> shapes)
+    {
+        var tree = new P.ShapeTree(
+            new P.NonVisualGroupShapeProperties(
+                new P.NonVisualDrawingProperties { Id = 1U, Name = "" },
+                new P.NonVisualGroupShapeDrawingProperties(),
+                new P.ApplicationNonVisualDrawingProperties()),
+            new P.GroupShapeProperties(new A.TransformGroup()));
+        foreach (OpenXmlElement shape in shapes)
+            tree.Append(shape);
+
+        var common = new P.CommonSlideData(tree);
+        common.PrependChild(new P.Background(new P.BackgroundProperties(new A.GradientFill(
+            new A.GradientStopList(
+                new A.GradientStop(new A.RgbColorModelHex { Val = "FFFFFF" }) { Position = 0 },
+                new A.GradientStop(new A.RgbColorModelHex { Val = "B8CCE4" }) { Position = 100000 }),
+            new A.LinearGradientFill { Angle = 5400000 }))));
+        return new P.Slide(common, new P.ColorMapOverride(new A.MasterColorMapping()));
+    }
+
     private static P.Slide MakeSlide(List<OpenXmlElement> shapes, string? backgroundHex = null)
     {
         var tree = new P.ShapeTree(
@@ -151,7 +198,16 @@ internal static class PptxTestHelper
                     new P.NonVisualDrawingProperties { Id = 1U, Name = "" },
                     new P.NonVisualGroupShapeDrawingProperties(),
                     new P.ApplicationNonVisualDrawingProperties()),
-                new P.GroupShapeProperties(new A.TransformGroup()))),
+                new P.GroupShapeProperties(new A.TransformGroup()),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 20U, Name = "MasterBar" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr()),
+                    new P.ShapeProperties(
+                        new A.Transform2D(new A.Offset { X = 0, Y = 6400000 }, new A.Extents { Cx = 12192000, Cy = 250000 }),
+                        new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle },
+                        new A.SolidFill(new A.SchemeColor { Val = A.SchemeColorValues.Accent1 }))))),
             new P.ColorMap
             {
                 Background1 = A.ColorSchemeIndexValues.Light1,
@@ -176,13 +232,29 @@ internal static class PptxTestHelper
                     new P.NonVisualDrawingProperties { Id = 1U, Name = "" },
                     new P.NonVisualGroupShapeDrawingProperties(),
                     new P.ApplicationNonVisualDrawingProperties()),
-                new P.GroupShapeProperties(new A.TransformGroup()))) { Name = "Blank" },
+                new P.GroupShapeProperties(new A.TransformGroup()),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 2U, Name = "LayoutTitle" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr(P.PlaceholderValues.Title)),
+                    new P.ShapeProperties(new A.Transform2D(new A.Offset { X = 700000, Y = 450000 }, new A.Extents { Cx = 10600000, Cy = 1000000 }))),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 3U, Name = "LayoutBody" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr(P.PlaceholderValues.Body, 1U)),
+                    new P.ShapeProperties(new A.Transform2D(new A.Offset { X = 800000, Y = 1800000 }, new A.Extents { Cx = 6200000, Cy = 1800000 }))))) { Name = "Blank" },
             new P.ColorMapOverride(new A.MasterColorMapping()))
         {
             Type = P.SlideLayoutValues.Blank,
             Preserve = true,
         };
         layoutPart.AddPart(masterPart);
+
+        ThemePart themePart = masterPart.AddNewPart<ThemePart>("rId2");
+        using (var themeWriter = new StreamWriter(themePart.GetStream(FileMode.Create, FileAccess.Write), new UTF8Encoding(false)))
+            themeWriter.Write(ThemeXml);
 
         // 第 1 页：标题 + 项目符号正文 + 图片 + 形状色块 + 背景色 + 备注
         SlidePart slide1 = presPart.AddNewPart<SlidePart>();
@@ -200,6 +272,7 @@ internal static class PptxTestHelper
                 MakePara("第二点：展示图片与表格", 2400, false, true)),
             MakePictureShape(4, "Picture", 7200000, 1600000, 3600000, 2400000, rel1),
             MakeFilledRectShape(5, "Banner", 800000, 5650000, 9000000, 600000, "4472C4", "底部色块：形状渲染测试", 2000),
+            MakeStyledShape(6, "StyledBox", 800000, 3950000, 5600000, 1150000, "样式引用形状：主题填充与线条", 2000),
         }, "EEF3FA");
         slideIdList.AppendChild(new P.SlideId { Id = 256U, RelationshipId = presPart.GetIdOfPart(slide1) });
 
@@ -246,7 +319,99 @@ internal static class PptxTestHelper
         });
         slideIdList.AppendChild(new P.SlideId { Id = 258U, RelationshipId = presPart.GetIdOfPart(slide3) });
 
+        // 第 4 页：占位符无 xfrm（从版式继承位置）+ 渐变背景
+        SlidePart slide4 = presPart.AddNewPart<SlidePart>();
+        slide4.AddPart(layoutPart, "rId1");
+        slide4.Slide = MakeGradientSlide(new List<OpenXmlElement>
+        {
+            new P.Shape(
+                new P.NonVisualShapeProperties(
+                    new P.NonVisualDrawingProperties { Id = 2U, Name = "Title 1" },
+                    new P.NonVisualShapeDrawingProperties(),
+                    NvPr(P.PlaceholderValues.Title)),
+                new P.ShapeProperties(),
+                MakeTextBody(new A.BodyProperties(), MakePara("占位符继承标题", 4000, true, false, "1F4E79"))),
+            new P.Shape(
+                new P.NonVisualShapeProperties(
+                    new P.NonVisualDrawingProperties { Id = 3U, Name = "Content 1" },
+                    new P.NonVisualShapeDrawingProperties(),
+                    NvPr(P.PlaceholderValues.Body)),
+                new P.ShapeProperties(),
+                MakeTextBody(new A.BodyProperties(), MakePara("占位符继承正文内容：位置来自版式", 2400, false, false, "333333"))),
+        });
+        slideIdList.AppendChild(new P.SlideId { Id = 259U, RelationshipId = presPart.GetIdOfPart(slide4) });
+
         presPart.Presentation.Save();
+    }
+
+    private const string ThemeXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+          <a:themeElements>
+            <a:clrScheme name="Office">
+              <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+              <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+              <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+              <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+              <a:accent1><a:srgbClr val="2E75B6"/></a:accent1>
+              <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+              <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+              <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+              <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+              <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+              <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+              <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+            </a:clrScheme>
+            <a:fontScheme name="Office">
+              <a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+              <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+            </a:fontScheme>
+            <a:fmtScheme name="Office">
+              <a:fillStyleLst>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+              </a:fillStyleLst>
+              <a:lnStyleLst>
+                <a:ln w="9525" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>
+                <a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>
+                <a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>
+              </a:lnStyleLst>
+              <a:effectStyleLst>
+                <a:effectStyle><a:effectLst/></a:effectStyle>
+                <a:effectStyle><a:effectLst/></a:effectStyle>
+                <a:effectStyle><a:effectLst/></a:effectStyle>
+              </a:effectStyleLst>
+              <a:bgFillStyleLst>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+                <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+              </a:bgFillStyleLst>
+            </a:fmtScheme>
+          </a:themeElements>
+        </a:theme>
+        """;
+
+
+    public static bool HasColorNear(SKBitmap bmp, int r, int g, int b, int tolerance)
+    {
+        for (int y = 0; y < bmp.Height; y += 2)
+        {
+            for (int x = 0; x < bmp.Width; x += 2)
+            {
+                SKColor c = bmp.GetPixel(x, y);
+                if (Math.Abs(c.Red - r) <= tolerance && Math.Abs(c.Green - g) <= tolerance && Math.Abs(c.Blue - b) <= tolerance)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool TopBottomColorsDiffer(SKBitmap bmp)
+    {
+        SKColor top = bmp.GetPixel(bmp.Width / 2, Math.Min(5, bmp.Height - 1));
+        SKColor bottom = bmp.GetPixel(bmp.Width / 2, Math.Max(0, bmp.Height - 30));
+        return Math.Abs(top.Red - bottom.Red) + Math.Abs(top.Green - bottom.Green) + Math.Abs(top.Blue - bottom.Blue) > 25;
     }
 
     public static bool HasNonWhitePixels(SKBitmap bmp)

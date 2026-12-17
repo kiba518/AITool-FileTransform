@@ -20,6 +20,29 @@ public enum PdfTextAlign
     Right,
 }
 
+public sealed class PdfTextSpan
+{
+    public string Text { get; set; } = "";
+    public double FontSize { get; set; } = 11;
+    public bool Bold { get; set; }
+    public bool Italic { get; set; }
+    public bool Mono { get; set; }
+    public XColor Color { get; set; } = XColor.FromArgb(0, 0, 0);
+    public string? FontFamily { get; set; }
+}
+
+public sealed class PdfCell
+{
+    public string Text { get; set; } = "";
+    public int ColSpan { get; set; } = 1;
+    public XColor? Fill { get; set; }
+    public bool Bold { get; set; }
+    public double FontSize { get; set; } = 10;
+    public XColor Color { get; set; } = XColor.FromArgb(0, 0, 0);
+    public string? FontFamily { get; set; }
+    public PdfTextAlign Align { get; set; } = PdfTextAlign.Left;
+}
+
 /// <summary>基于 PDFsharp 的简易 A4 排版器，支持换行、分页、表格与代码块。</summary>
 public sealed class PdfLayout : IDisposable
 {
@@ -28,7 +51,7 @@ public sealed class PdfLayout : IDisposable
     private const double Margin = 56;
 
     private readonly PdfDocument _document = new();
-    private readonly Dictionary<(double, XFontStyleEx, bool), XFont> _fontCache = new();
+    private readonly Dictionary<(double, XFontStyleEx, bool, string?), XFont> _fontCache = new();
     private PdfPage _page = null!;
     private XGraphics _graphics = null!;
     private double _y;
@@ -40,6 +63,7 @@ public sealed class PdfLayout : IDisposable
     public double ContentWidth => PageWidthPt - Margin * 2;
     public double ContentLeft => Margin;
     public double ContentBottom => PageHeightPt - Margin;
+    public double ContentHeight => PageHeightPt - Margin * 2;
 
     public PdfLayout(string title)
     {
@@ -68,13 +92,47 @@ public sealed class PdfLayout : IDisposable
         return candidates[0];
     }
 
-    private XFont GetFont(double size, XFontStyleEx style, bool mono)
+    private XFont GetFont(double size, XFontStyleEx style, bool mono) => GetFont(size, style, mono, null);
+
+    private static readonly HashSet<string> RequestableFamilies = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Arial", "Arial Black", "Calibri", "Calibri Light", "Times New Roman", "Segoe UI",
+        "Georgia", "Verdana", "Consolas", "Courier New", "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC",
+    };
+
+    private static readonly HashSet<string> CjkCapableFamilies = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC",
+    };
+
+    private static bool IsCjkCapableFamily(string? family) =>
+        !string.IsNullOrWhiteSpace(family) && CjkCapableFamilies.Contains(family.Trim());
+
+    private static string ResolveRequestedFamily(string? requested, bool mono)
+    {
+        if (mono)
+            return MonoFamily;
+        if (string.IsNullOrWhiteSpace(requested))
+            return BodyFamily;
+        string family = requested.Trim();
+        return RequestableFamilies.Contains(family) ? family : BodyFamily;
+    }
+
+    private XFont GetFont(double size, XFontStyleEx style, bool mono, string? requestedFamily)
     {
         size = Math.Round(size, 1);
-        var key = (size, style, mono);
+        string family = ResolveRequestedFamily(requestedFamily, mono);
+        var key = (size, style, mono, family);
         if (!_fontCache.TryGetValue(key, out XFont? font))
         {
-            font = new XFont(mono ? MonoFamily : BodyFamily, size, style, new XPdfFontOptions(PdfFontEncoding.Unicode));
+            try
+            {
+                font = new XFont(family, size, style, new XPdfFontOptions(PdfFontEncoding.Unicode));
+            }
+            catch
+            {
+                font = new XFont(mono ? MonoFamily : BodyFamily, size, style, new XPdfFontOptions(PdfFontEncoding.Unicode));
+            }
             _fontCache[key] = font;
         }
         return font;
@@ -207,67 +265,108 @@ public sealed class PdfLayout : IDisposable
 
     public void DrawTable(IReadOnlyList<IReadOnlyList<string>> rows, double fontSize = 10, bool boldFirstRow = false)
     {
+        var cells = new List<IReadOnlyList<PdfCell>>();
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var row = new List<PdfCell>();
+            foreach (string text in rows[r])
+                row.Add(new PdfCell { Text = text, FontSize = fontSize, Bold = boldFirstRow && r == 0 });
+            cells.Add(row);
+        }
+        DrawTable(cells, null, fontSize);
+    }
+
+    public void DrawTable(IReadOnlyList<IReadOnlyList<PdfCell>> rows, IReadOnlyList<double>? columnWeights = null, double defaultFontSize = 10)
+    {
         if (rows.Count == 0)
             return;
-        int columnCount = rows.Max(r => r.Count);
+        int columnCount = rows.Max(r => r.Sum(c => Math.Max(1, c.ColSpan)));
         if (columnCount == 0)
             return;
 
         var weights = new double[columnCount];
-        for (int c = 0; c < columnCount; c++)
+        if (columnWeights is not null && columnWeights.Count > 0)
         {
-            int maxLength = 4;
-            foreach (var row in rows)
-            {
-                if (c < row.Count)
-                    maxLength = Math.Max(maxLength, row[c].Replace("\n", " ").Length);
-            }
-            weights[c] = Math.Clamp(maxLength, 6, 40);
+            for (int c = 0; c < columnCount; c++)
+                weights[c] = c < columnWeights.Count ? Math.Max(columnWeights[c], 1) : 1;
         }
-        double weightSum = weights.Sum();
-        var widths = weights.Select(w => ContentWidth * w / weightSum).ToArray();
-
-        XFont normalFont = GetFont(fontSize, XFontStyleEx.Regular, false);
-        XFont boldFont = GetFont(fontSize, XFontStyleEx.Bold, false);
-        double lineSpacing = fontSize * 1.45;
-        const double padding = 4;
-
-        var borderPen = new XPen(XColor.FromArgb(120, 120, 120), 0.7);
-
-        for (int r = 0; r < rows.Count; r++)
+        else
         {
-            bool bold = boldFirstRow && r == 0;
-            XFont font = bold ? boldFont : normalFont;
-            var cellLines = new List<List<string>>();
-            int maxLines = 1;
             for (int c = 0; c < columnCount; c++)
             {
-                string cell = c < rows[r].Count ? rows[r][c] : "";
-                List<string> lines = WrapText(cell, font, Math.Max(20, widths[c] - padding * 2));
-                cellLines.Add(lines);
-                maxLines = Math.Max(maxLines, lines.Count);
+                int maxLength = 4;
+                foreach (var row in rows)
+                {
+                    int col = 0;
+                    foreach (PdfCell cell in row)
+                    {
+                        int span = Math.Max(1, cell.ColSpan);
+                        if (c >= col && c < col + span)
+                            maxLength = Math.Max(maxLength, cell.Text.Replace("\n", " ").Length / span);
+                        col += span;
+                    }
+                }
+                weights[c] = Math.Clamp(maxLength, 6, 40);
             }
-            double rowHeight = maxLines * lineSpacing + padding * 2;
-            if (!EnsureSpace(rowHeight))
+        }
+
+        double weightSum = weights.Sum();
+        if (weightSum <= 0)
+            weightSum = columnCount;
+        var widths = weights.Select(w => ContentWidth * w / weightSum).ToArray();
+        const double padding = 4;
+        var borderPen = new XPen(XColor.FromArgb(140, 140, 140), 0.7);
+
+        foreach (var row in rows)
+        {
+            var prepared = new List<(PdfCell Cell, double Width, List<string> Lines, XFont Font, double FontSize, double LineHeight)>();
+            int maxLines = 1;
+            double rowFontMax = defaultFontSize;
+            int col = 0;
+            foreach (PdfCell cell in row)
             {
-                // 换页后重新计算一次位置
+                int span = Math.Min(Math.Max(1, cell.ColSpan), Math.Max(1, columnCount - col));
+                double cellWidth = 0;
+                for (int k = 0; k < span && col + k < columnCount; k++)
+                    cellWidth += widths[col + k];
+                double fontSize = cell.FontSize > 0 ? cell.FontSize : defaultFontSize;
+                XFont font = GetFont(fontSize, cell.Bold ? XFontStyleEx.Bold : XFontStyleEx.Regular, false, cell.FontFamily);
+                List<string> lines = WrapText(cell.Text, font, Math.Max(20, cellWidth - padding * 2));
+                prepared.Add((cell, cellWidth, lines, font, fontSize, fontSize * 1.45));
+                maxLines = Math.Max(maxLines, lines.Count);
+                rowFontMax = Math.Max(rowFontMax, fontSize);
+                col += span;
             }
+
+            double rowHeight = maxLines * (rowFontMax * 1.45) + padding * 2;
+            EnsureSpace(rowHeight);
+            double maxRowHeight = ContentBottom - Margin;
+            if (rowHeight > maxRowHeight)
+                rowHeight = maxRowHeight;
 
             double x = Margin;
-            for (int c = 0; c < columnCount; c++)
+            foreach (var item in prepared)
             {
-                double w = widths[c];
-                if (bold)
-                    _graphics.DrawRectangle(new XSolidBrush(XColor.FromArgb(238, 241, 245)), x, _y, w, rowHeight);
-                _graphics.DrawRectangle(borderPen, x, _y, w, rowHeight);
+                if (item.Cell.Fill.HasValue)
+                    _graphics.DrawRectangle(new XSolidBrush(item.Cell.Fill.Value), x, _y, item.Width, rowHeight);
+                _graphics.DrawRectangle(borderPen, x, _y, item.Width, rowHeight);
                 double ty = _y + padding;
-                foreach (string line in cellLines[c])
+                double avail = Math.Max(8, item.Width - padding * 2);
+                foreach (string line in item.Lines)
                 {
                     if (line.Length > 0)
-                        _graphics.DrawString(line, font, XBrushes.Black, new XPoint(x + padding, ty), XStringFormats.TopLeft);
-                    ty += lineSpacing;
+                    {
+                        double lineWidth = _graphics.MeasureString(line, item.Font).Width;
+                        double tx = x + padding;
+                        if (item.Cell.Align == PdfTextAlign.Center)
+                            tx += Math.Max(0, (avail - lineWidth) / 2);
+                        else if (item.Cell.Align == PdfTextAlign.Right)
+                            tx += Math.Max(0, avail - lineWidth);
+                        _graphics.DrawString(line, item.Font, new XSolidBrush(item.Cell.Color), new XPoint(tx, ty), XStringFormats.TopLeft);
+                    }
+                    ty += item.LineHeight;
                 }
-                x += w;
+                x += item.Width;
             }
             _y += rowHeight;
         }
@@ -341,6 +440,231 @@ public sealed class PdfLayout : IDisposable
         return -1;
     }
 
+    public void PageBreak()
+    {
+        if (_y > Margin + 1)
+            NewPage();
+    }
+
+    public void DrawImage(byte[] imageBytes, double desiredWidthPt = 0, double maxHeightPt = 620, PdfTextAlign align = PdfTextAlign.Left)
+    {
+        if (imageBytes.Length == 0)
+            return;
+        using var ms = new MemoryStream(imageBytes);
+        using XImage image = XImage.FromStream(ms);
+        double pxW = Math.Max(1, image.PixelWidth);
+        double pxH = Math.Max(1, image.PixelHeight);
+        double width = desiredWidthPt > 1 ? Math.Min(desiredWidthPt, ContentWidth) : ContentWidth;
+        double height = width * pxH / pxW;
+        double maxHeight = Math.Min(maxHeightPt, ContentHeight);
+        if (height > maxHeight)
+        {
+            height = maxHeight;
+            width = height * pxW / pxH;
+        }
+        if (_y + height > ContentBottom && _y > Margin + 1)
+            NewPage();
+        double remaining = ContentBottom - _y;
+        if (height > remaining && remaining > 20)
+        {
+            height = remaining;
+            width = height * pxW / pxH;
+        }
+        double x = Margin;
+        if (align == PdfTextAlign.Center)
+            x = Margin + (ContentWidth - width) / 2;
+        else if (align == PdfTextAlign.Right)
+            x = Margin + ContentWidth - width;
+        _graphics.DrawImage(image, x, _y, width, height);
+        _y += height + 8;
+    }
+
+    private sealed class InlineToken
+    {
+        public string Text { get; init; } = "";
+        public XFont Font { get; init; } = null!;
+        public XBrush Brush { get; init; } = null!;
+        public double Width { get; init; }
+        public double FontSize { get; init; }
+        public bool IsSpace { get; init; }
+        public bool IsBreak { get; init; }
+    }
+
+    /// <summary>绘制带多种样式（粗体/斜体/颜色/字号/字体）的富文本段落，支持中文/英文换行与对齐。</summary>
+    public void DrawRichParagraph(
+        IReadOnlyList<PdfTextSpan> spans,
+        double spaceBefore = 0,
+        double spaceAfter = 4,
+        double lineHeight = 1.55,
+        double indent = 0,
+        PdfTextAlign align = PdfTextAlign.Left)
+    {
+        _y += spaceBefore;
+        if (spans.Count == 0 || spans.All(p => p.Text.Length == 0))
+        {
+            _y += 11 * lineHeight * 0.8;
+            return;
+        }
+
+        var tokens = new List<InlineToken>();
+        foreach (PdfTextSpan span in spans)
+        {
+            if (span.Text.Length == 0)
+                continue;
+            double fontSize = Math.Clamp(span.FontSize <= 0 ? 11 : span.FontSize, 4, 200);
+            bool hasCjk = span.Text.Any(PdfTextService.IsCjk);
+            string? family = span.FontFamily;
+            if (hasCjk && !IsCjkCapableFamily(family))
+                family = null;
+            XFontStyleEx style = span.Bold && span.Italic ? XFontStyleEx.BoldItalic
+                : span.Bold ? XFontStyleEx.Bold
+                : span.Italic ? XFontStyleEx.Italic
+                : XFontStyleEx.Regular;
+            XFont font = GetFont(fontSize, style, span.Mono, family);
+            var brush = new XSolidBrush(span.Color);
+
+            var buffer = new StringBuilder();
+            void Flush()
+            {
+                if (buffer.Length == 0)
+                    return;
+                string text = buffer.ToString();
+                tokens.Add(new InlineToken
+                {
+                    Text = text,
+                    Font = font,
+                    Brush = brush,
+                    FontSize = fontSize,
+                    Width = _graphics.MeasureString(text, font).Width,
+                });
+                buffer.Clear();
+            }
+
+            foreach (char ch in span.Text)
+            {
+                if (ch == '\n')
+                {
+                    Flush();
+                    tokens.Add(new InlineToken { Text = "\n", Font = font, Brush = brush, FontSize = fontSize, IsBreak = true });
+                }
+                else if (ch == ' ' || ch == '\t')
+                {
+                    Flush();
+                    string spaces = ch == '\t' ? "    " : " ";
+                    tokens.Add(new InlineToken
+                    {
+                        Text = spaces,
+                        Font = font,
+                        Brush = brush,
+                        FontSize = fontSize,
+                        IsSpace = true,
+                        Width = _graphics.MeasureString(spaces, font).Width,
+                    });
+                }
+                else if (PdfTextService.IsCjk(ch))
+                {
+                    Flush();
+                    string single = ch.ToString();
+                    tokens.Add(new InlineToken
+                    {
+                        Text = single,
+                        Font = font,
+                        Brush = brush,
+                        FontSize = fontSize,
+                        Width = _graphics.MeasureString(single, font).Width,
+                    });
+                }
+                else
+                {
+                    buffer.Append(ch);
+                }
+            }
+            Flush();
+        }
+
+        double available = Math.Max(20, ContentWidth - indent);
+        var line = new List<InlineToken>();
+        double lineWidth = 0;
+        double maxFontSize = 0;
+        bool hasContent = false;
+        double defaultFontSize = Math.Max(11, spans[0].FontSize <= 0 ? 11 : spans[0].FontSize);
+
+        void DrawLine()
+        {
+            while (line.Count > 0 && line[^1].IsSpace)
+            {
+                lineWidth -= line[^1].Width;
+                line.RemoveAt(line.Count - 1);
+            }
+            double size = maxFontSize > 0 ? maxFontSize : defaultFontSize;
+            double lh = size * lineHeight;
+            EnsureSpace(lh);
+            double offset = 0;
+            if (align == PdfTextAlign.Center)
+                offset = Math.Max(0, (available - lineWidth) / 2);
+            else if (align == PdfTextAlign.Right)
+                offset = Math.Max(0, available - lineWidth);
+            double x = Margin + indent + offset;
+            foreach (InlineToken token in line)
+            {
+                if (!token.IsBreak && token.Text.Length > 0)
+                    _graphics.DrawString(token.Text, token.Font, token.Brush, new XPoint(x, _y), XStringFormats.TopLeft);
+                x += token.Width;
+            }
+            _y += lh;
+            line.Clear();
+            lineWidth = 0;
+            maxFontSize = 0;
+            hasContent = false;
+        }
+
+        foreach (InlineToken token in tokens)
+        {
+            if (token.IsBreak)
+            {
+                DrawLine();
+                continue;
+            }
+            if (token.IsSpace)
+            {
+                if (!hasContent)
+                    continue;
+                if (lineWidth + token.Width > available)
+                {
+                    DrawLine();
+                    continue;
+                }
+                line.Add(token);
+                lineWidth += token.Width;
+                continue;
+            }
+            if (hasContent && lineWidth + token.Width > available)
+                DrawLine();
+            if (token.Width > available && token.Text.Length > 1)
+            {
+                foreach (char ch in token.Text)
+                {
+                    string single = ch.ToString();
+                    double cw = _graphics.MeasureString(single, token.Font).Width;
+                    if (hasContent && lineWidth + cw > available)
+                        DrawLine();
+                    line.Add(new InlineToken { Text = single, Font = token.Font, Brush = token.Brush, FontSize = token.FontSize, Width = cw });
+                    lineWidth += cw;
+                    maxFontSize = Math.Max(maxFontSize, token.FontSize);
+                    hasContent = true;
+                }
+                continue;
+            }
+            line.Add(token);
+            lineWidth += token.Width;
+            maxFontSize = Math.Max(maxFontSize, token.FontSize);
+            hasContent = true;
+        }
+        if (line.Count > 0 || hasContent)
+            DrawLine();
+        _y += spaceAfter;
+    }
+
     public void Save(string outputPath)
     {
         _graphics?.Dispose();
@@ -373,14 +697,24 @@ public static class PdfCreateService
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-            var streams = new List<MemoryStream>();
-            using (var document = new PdfDocument())
+            var frames = new List<(byte[] Bytes, int Width, int Height)>();
+            foreach (string imagePath in imagePaths)
             {
+                ct.ThrowIfCancellationRequested();
+                frames.AddRange(LoadImageFrames(imagePath));
+            }
+            if (frames.Count == 0)
+                throw new InvalidOperationException("没有可转换的图片内容。");
+
+            var streams = new List<MemoryStream>();
+            try
+            {
+                using var document = new PdfDocument();
                 document.Info.Creator = "PDF 转换工具";
-                for (int i = 0; i < imagePaths.Count; i++)
+                for (int i = 0; i < frames.Count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    EncodeImageForPdf(imagePaths[i], out byte[] bytes, out int width, out int height);
+                    var (bytes, width, height) = frames[i];
                     var ms = new MemoryStream(bytes);
                     streams.Add(ms);
                     using XImage image = XImage.FromStream(ms);
@@ -403,12 +737,15 @@ public static class PdfCreateService
                     double y = (pageHeight - drawH) / 2;
                     gfx.DrawImage(image, x, y, drawW, drawH);
 
-                    percent?.Report((int)Math.Round((i + 1) * 100.0 / imagePaths.Count));
+                    percent?.Report((int)Math.Round((i + 1) * 100.0 / frames.Count));
                 }
                 document.Save(outputPath);
             }
-            foreach (MemoryStream ms in streams)
-                ms.Dispose();
+            finally
+            {
+                foreach (MemoryStream ms in streams)
+                    ms.Dispose();
+            }
 
             outcome.OutputFiles.Add(outputPath);
             outcome.Success = true;
@@ -424,37 +761,83 @@ public static class PdfCreateService
         return outcome;
     }
 
-    private static void EncodeImageForPdf(string imagePath, out byte[] bytes, out int width, out int height)
+    private static List<(byte[] Bytes, int Width, int Height)> LoadImageFrames(string imagePath)
     {
+        string ext = Path.GetExtension(imagePath).ToLowerInvariant();
+        var frames = new List<(byte[] Bytes, int Width, int Height)>();
+
+        // JPEG 原图直嵌，避免二次压缩损失画质
+        if (ext is ".jpg" or ".jpeg")
+        {
+            try
+            {
+                byte[] raw = File.ReadAllBytes(imagePath);
+                using SKBitmap? probe = SKBitmap.Decode(imagePath);
+                if (probe is not null && raw.Length > 0)
+                {
+                    frames.Add((raw, probe.Width, probe.Height));
+                    return frames;
+                }
+            }
+            catch
+            {
+                frames.Clear();
+            }
+        }
+
+        // 多帧 TIFF / GIF 逐帧读取
+        if (ext is ".tif" or ".tiff" or ".gif")
+        {
+            try
+            {
+                using System.Drawing.Image image = System.Drawing.Image.FromFile(imagePath);
+                if (image.FrameDimensionsList.Length > 0)
+                {
+                    var dimension = new System.Drawing.Imaging.FrameDimension(image.FrameDimensionsList[0]);
+                    int frameCount = image.GetFrameCount(dimension);
+                    for (int frame = 0; frame < frameCount; frame++)
+                    {
+                        image.SelectActiveFrame(dimension, frame);
+                        using var frameStream = new MemoryStream();
+                        image.Save(frameStream, System.Drawing.Imaging.ImageFormat.Png);
+                        frames.Add((frameStream.ToArray(), image.Width, image.Height));
+                    }
+                    if (frames.Count > 0)
+                        return frames;
+                }
+            }
+            catch
+            {
+                frames.Clear();
+            }
+        }
+
         try
         {
             using SKBitmap? bitmap = SKBitmap.Decode(imagePath);
             if (bitmap is not null)
             {
-                width = bitmap.Width;
-                height = bitmap.Height;
                 using SKImage image = SKImage.FromBitmap(bitmap);
                 bool opaque = bitmap.AlphaType == SKAlphaType.Opaque;
                 using SKData data = opaque
-                    ? image.Encode(SKEncodedImageFormat.Jpeg, 88)
+                    ? image.Encode(SKEncodedImageFormat.Jpeg, 92)
                     : image.Encode(SKEncodedImageFormat.Png, 100);
-                bytes = data.ToArray();
-                return;
+                frames.Add((data.ToArray(), bitmap.Width, bitmap.Height));
+                return frames;
             }
         }
         catch
         {
-            // 交给 GDI+ 回退处理（例如 TIFF）
+            // 交给 GDI+ 回退处理
         }
 
         try
         {
             using System.Drawing.Image image = System.Drawing.Image.FromFile(imagePath);
-            width = image.Width;
-            height = image.Height;
             using var ms = new MemoryStream();
             image.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-            bytes = ms.ToArray();
+            frames.Add((ms.ToArray(), image.Width, image.Height));
+            return frames;
         }
         catch (Exception ex)
         {
@@ -532,7 +915,8 @@ public static class PdfCreateService
         {
             if (paragraph.Length == 0)
                 return;
-            layout.DrawParagraph(StripInlineMarkdown(paragraph.ToString().Trim()), 11, spaceAfter: 8, lineHeight: 1.65);
+            var spans = ParseMarkdownSpans(paragraph.ToString().Trim(), 11);
+            layout.DrawRichParagraph(spans, spaceAfter: 8, lineHeight: 1.65);
             paragraph.Clear();
         }
 
@@ -596,29 +980,49 @@ public static class PdfCreateService
                     4 => 13,
                     _ => 12,
                 };
-                layout.DrawParagraph(
-                    StripInlineMarkdown(trimmed[(level + 1)..].Trim()),
-                    size,
-                    bold: true,
+                var headingSpans = ParseMarkdownSpans(trimmed[(level + 1)..].Trim(), size, bold: true);
+                layout.DrawRichParagraph(
+                    headingSpans,
                     spaceBefore: level <= 2 ? 12 : 8,
                     spaceAfter: level <= 2 ? 8 : 5,
                     lineHeight: 1.4);
                 continue;
             }
 
+            // Markdown 管道表格
+            if (trimmed.Contains('|') && i + 1 < lines.Length && IsMarkdownTableSeparator(lines[i + 1]))
+            {
+                FlushParagraph();
+                var rows = new List<IReadOnlyList<string>>();
+                rows.Add(ParseMarkdownTableRow(trimmed));
+                int j = i + 2;
+                while (j < lines.Length && lines[j].Trim().Length > 0 && lines[j].Contains('|'))
+                {
+                    rows.Add(ParseMarkdownTableRow(lines[j]));
+                    j++;
+                }
+                if (rows.Count > 0)
+                    layout.DrawTable(rows, 10, boldFirstRow: true);
+                i = j - 1;
+                continue;
+            }
+
             if (trimmed.StartsWith(">"))
             {
                 FlushParagraph();
-                string quote = StripInlineMarkdown(trimmed.TrimStart('>').Trim());
-                layout.DrawParagraph(quote, 11, italic: true, indent: 16, spaceAfter: 6, brush: XBrushes.DimGray);
+                string quote = trimmed.TrimStart('>').Trim();
+                var quoteSpans = ParseMarkdownSpans(quote, 11, italic: true, color: XColor.FromArgb(110, 110, 110));
+                layout.DrawRichParagraph(quoteSpans, spaceAfter: 6, lineHeight: 1.55, indent: 16);
                 continue;
             }
 
             if (trimmed.StartsWith("- ") || trimmed.StartsWith("* ") || trimmed.StartsWith("+ "))
             {
                 FlushParagraph();
-                string item = StripInlineMarkdown(trimmed[2..].Trim());
-                layout.DrawParagraph("•  " + item, 11, indent: 18, spaceAfter: 4, lineHeight: 1.55);
+                string item = trimmed[2..].Trim();
+                var spans = ParseMarkdownSpans(item, 11);
+                spans.Insert(0, new PdfTextSpan { Text = "•  ", FontSize = 11 });
+                layout.DrawRichParagraph(spans, spaceAfter: 4, lineHeight: 1.55, indent: 18);
                 continue;
             }
 
@@ -626,8 +1030,10 @@ public static class PdfCreateService
             if (numbered.Success)
             {
                 FlushParagraph();
-                string item = StripInlineMarkdown(numbered.Groups[2].Value.Trim());
-                layout.DrawParagraph($"{numbered.Groups[1].Value}.  {item}", 11, indent: 18, spaceAfter: 4, lineHeight: 1.55);
+                string item = numbered.Groups[2].Value.Trim();
+                var spans = ParseMarkdownSpans(item, 11);
+                spans.Insert(0, new PdfTextSpan { Text = $"{numbered.Groups[1].Value}.  ", FontSize = 11 });
+                layout.DrawRichParagraph(spans, spaceAfter: 4, lineHeight: 1.55, indent: 18);
                 continue;
             }
 
@@ -641,6 +1047,85 @@ public static class PdfCreateService
             layout.DrawCodeBlock(codeLines);
         FlushParagraph();
         percent?.Report(95);
+    }
+
+    private static bool IsMarkdownTableSeparator(string line)
+    {
+        string t = line.Trim();
+        if (!t.Contains('-') || !t.Contains('|') && !Regex.IsMatch(t, @"^:?-{2,}:?$"))
+            return false;
+        return Regex.IsMatch(t, @"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$");
+    }
+
+    private static List<string> ParseMarkdownTableRow(string row)
+    {
+        string t = row.Trim();
+        if (t.StartsWith('|'))
+            t = t[1..];
+        if (t.EndsWith('|'))
+            t = t[..^1];
+        return t.Split('|').Select(c => StripInlineMarkdown(c.Trim())).ToList();
+    }
+
+    private static List<PdfTextSpan> ParseMarkdownSpans(string text, double fontSize, bool bold = false, bool italic = false, XColor? color = null)
+    {
+        var spans = new List<PdfTextSpan>();
+        if (string.IsNullOrEmpty(text))
+            return spans;
+        XColor baseColor = color ?? XColor.FromArgb(0, 0, 0);
+
+        void Add(string t, bool b, bool i, bool mono, XColor c, double size)
+        {
+            if (t.Length == 0)
+                return;
+            if (spans.Count > 0 &&
+                spans[^1].Bold == b && spans[^1].Italic == i && spans[^1].Mono == mono &&
+                spans[^1].Color == c && Math.Abs(spans[^1].FontSize - size) < 0.01)
+            {
+                spans[^1].Text += t;
+            }
+            else
+            {
+                spans.Add(new PdfTextSpan
+                {
+                    Text = t,
+                    FontSize = size,
+                    Bold = b,
+                    Italic = i,
+                    Mono = mono,
+                    Color = c,
+                });
+            }
+        }
+
+        var pattern = new Regex(@"\*\*(.+?)\*\*|__(.+?)__|`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|(?<!\*)\*([^*\n]+)\*(?!\*)|(?<!_)_([^_\n]+)_(?!_)");
+        int pos = 0;
+        foreach (Match match in pattern.Matches(text))
+        {
+            if (match.Index > pos)
+                Add(text[pos..match.Index], bold, italic, false, baseColor, fontSize);
+            if (match.Groups[1].Success || match.Groups[2].Success)
+            {
+                Add(match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value, true, italic, false, baseColor, fontSize);
+            }
+            else if (match.Groups[3].Success)
+            {
+                Add(match.Groups[3].Value, bold, italic, true, XColor.FromArgb(0x8B, 0x1A, 0x1A), fontSize * 0.95);
+            }
+            else if (match.Groups[4].Success)
+            {
+                Add(match.Groups[4].Value, bold, italic, false, XColor.FromArgb(0x05, 0x63, 0xC1), fontSize);
+                Add($" ({match.Groups[5].Value})", false, false, false, XColor.FromArgb(0x60, 0x7D, 0x8B), fontSize * 0.9);
+            }
+            else if (match.Groups[6].Success || match.Groups[7].Success)
+            {
+                Add(match.Groups[6].Success ? match.Groups[6].Value : match.Groups[7].Value, bold, true, false, baseColor, fontSize);
+            }
+            pos = match.Index + match.Length;
+        }
+        if (pos < text.Length)
+            Add(text[pos..], bold, italic, false, baseColor, fontSize);
+        return spans;
     }
 
     private static string JoinWrap(string previous, string next)
@@ -690,8 +1175,11 @@ public static class PdfCreateService
                 if (body is null)
                     throw new InvalidOperationException("无法读取 Word 文档内容，文件可能已损坏或不是有效的 .docx 文件。");
 
-                if (body.Descendants<Drawing>().Any())
-                    outcome.Warnings.Add("Word 文档中的图片未还原，仅转换了文字与表格。");
+                MainDocumentPart mainPart = wordDocument.MainDocumentPart!;
+                var numbering = new WordNumbering(mainPart);
+                bool hasUnsupportedPict = body.Descendants().Any(d => d.LocalName == "pict");
+                if (hasUnsupportedPict)
+                    outcome.Warnings.Add("Word 文档中的旧版 VML 图形/文本框未还原。");
 
                 using var layout = new PdfLayout(Path.GetFileNameWithoutExtension(inputPath));
                 var children = body.ChildElements.ToList();
@@ -702,7 +1190,7 @@ public static class PdfCreateService
                     OpenXmlElement child = children[i];
                     if (child is Paragraph paragraph)
                     {
-                        RenderWordParagraph(layout, paragraph);
+                        RenderWordParagraph(layout, paragraph, mainPart, numbering);
                     }
                     else if (child is Table table)
                     {
@@ -759,50 +1247,58 @@ public static class PdfCreateService
                !xml.Contains("w:val=\"false\"", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void RenderWordParagraph(PdfLayout layout, Paragraph paragraph)
+    private static string WordAttr(OpenXmlElement? element, string localName)
     {
-        string text = CollectParagraphText(paragraph).Trim();
-        ParagraphProperties? pPr = paragraph.ParagraphProperties;
-        string styleId = pPr?.ParagraphStyleId?.Val?.ToString() ?? "";
+        if (element is null)
+            return "";
+        foreach (OpenXmlAttribute attribute in element.GetAttributes())
+        {
+            if (attribute.LocalName == localName)
+                return attribute.Value ?? "";
+        }
+        return "";
+    }
 
+    private static bool WordOn(OpenXmlElement? element)
+    {
+        if (element is null)
+            return false;
+        string val = WordAttr(element, "val");
+        return !val.Equals("0", StringComparison.OrdinalIgnoreCase) &&
+               !val.Equals("false", StringComparison.OrdinalIgnoreCase) &&
+               !val.Equals("off", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static XColor? ParseHexColor(string? hex)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+            return null;
+        hex = hex.Trim().TrimStart('#');
+        if (hex.Length != 6)
+            return null;
+        try
+        {
+            return XColor.FromArgb(
+                Convert.ToByte(hex[..2], 16),
+                Convert.ToByte(hex.Substring(2, 2), 16),
+                Convert.ToByte(hex.Substring(4, 2), 16));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void RenderWordParagraph(PdfLayout layout, Paragraph paragraph, MainDocumentPart mainPart, WordNumbering numbering)
+    {
+        ParagraphProperties? pPr = paragraph.ParagraphProperties;
+        string styleId = WordAttr(pPr?.ParagraphStyleId, "val");
         bool isHeadingStyle = styleId.StartsWith("Heading", StringComparison.OrdinalIgnoreCase) || styleId.Equals("Title", StringComparison.OrdinalIgnoreCase);
         int headingLevel = 0;
         if (isHeadingStyle && styleId.Length > 7 && char.IsDigit(styleId[^1]))
             headingLevel = styleId[^1] - '0';
         else if (styleId.Equals("Title", StringComparison.OrdinalIgnoreCase))
             headingLevel = 1;
-
-        if (text.Length == 0)
-        {
-            layout.AddSpace(10);
-            return;
-        }
-
-        // 去掉多余换行，仅保留一个空格
-        text = text.Replace("\n", " ").Trim();
-
-        Run? firstRun = paragraph.Elements<Run>().FirstOrDefault(r => r.Elements<Text>().Any());
-        RunProperties? rPr = firstRun?.RunProperties;
-        bool bold = isHeadingStyle || IsOn(rPr?.Bold);
-        bool italic = IsOn(rPr?.Italic);
-
-        double fontSize = 11;
-        string sizeAttr = rPr?.FontSize?.Val?.ToString() ?? "";
-        if (double.TryParse(sizeAttr, out double halfPoints) && halfPoints > 0)
-            fontSize = Math.Clamp(halfPoints / 2.0, 6, 72);
-
-        if (isHeadingStyle)
-        {
-            fontSize = headingLevel switch
-            {
-                1 => 20,
-                2 => 17,
-                3 => 15,
-                4 => 13.5,
-                _ => 12.5,
-            };
-            bold = true;
-        }
 
         PdfTextAlign align = PdfTextAlign.Left;
         string justification = pPr?.Justification?.Val?.ToString() ?? "";
@@ -812,42 +1308,399 @@ public static class PdfCreateService
                  justification.Equals("end", StringComparison.OrdinalIgnoreCase))
             align = PdfTextAlign.Right;
 
-        bool isList = pPr?.NumberingProperties is not null;
-        double indent = 0;
-        if (isList)
+        double headingSize = headingLevel switch
         {
-            indent = 18;
-            text = "•  " + text;
-        }
-
-        double spaceBefore = isHeadingStyle ? 10 : (isList ? 0 : 4);
+            1 => 20,
+            2 => 17,
+            3 => 15,
+            4 => 13.5,
+            _ => 12.5,
+        };
+        double baseFontSize = isHeadingStyle ? headingSize : 11;
+        double spaceBefore = isHeadingStyle ? 10 : 4;
         double spaceAfter = isHeadingStyle ? 6 : 5;
         double lineHeight = isHeadingStyle ? 1.4 : 1.55;
+        bool isList = pPr?.NumberingProperties is not null;
+        double indent = isList ? 18 : 0;
 
-        layout.DrawParagraph(text, fontSize, bold, italic, false, indent, spaceBefore, spaceAfter, lineHeight, align: align);
+        var spans = new List<PdfTextSpan>();
+        bool hasContent = false;
+        bool pendingLastSpacing = true;
+        double defaultSpacingBefore = spaceBefore;
+
+        void FlushSpans(bool lastSegment)
+        {
+            if (spans.Count == 0 || spans.All(x => string.IsNullOrWhiteSpace(x.Text)))
+            {
+                spans.Clear();
+                return;
+            }
+            layout.DrawRichParagraph(spans, defaultSpacingBefore, lastSegment ? spaceAfter : 0, lineHeight, indent, align);
+            defaultSpacingBefore = 0;
+            spans.Clear();
+        }
+
+        var runs = paragraph.Descendants<Run>().ToList();
+        foreach (Run run in runs)
+        {
+            var drawings = run.Descendants<Drawing>().ToList();
+            if (drawings.Count > 0)
+            {
+                bool drewImage = false;
+                foreach (Drawing drawing in drawings)
+                {
+                    OpenXmlElement? blipElement = drawing.Descendants().FirstOrDefault(d => d.LocalName == "blip");
+                    string relId = "";
+                    if (blipElement is not null)
+                    {
+                        foreach (OpenXmlAttribute attribute in blipElement.GetAttributes())
+                        {
+                            if (attribute.LocalName == "embed")
+                            {
+                                relId = attribute.Value ?? "";
+                                break;
+                            }
+                        }
+                    }
+                    byte[]? bytes = null;
+                    if (relId.Length > 0)
+                    {
+                        try
+                        {
+                            if (mainPart.GetPartById(relId) is ImagePart imagePart)
+                            {
+                                using Stream stream = imagePart.GetStream();
+                                using var imageStream = new MemoryStream();
+                                stream.CopyTo(imageStream);
+                                bytes = imageStream.ToArray();
+                            }
+                        }
+                        catch
+                        {
+                            bytes = null;
+                        }
+                    }
+                    if (bytes is null)
+                        continue;
+                    double widthPt = 0;
+                    OpenXmlElement? extentElement = drawing.Descendants().FirstOrDefault(d => d.LocalName == "extent");
+                    if (extentElement is not null)
+                    {
+                        foreach (OpenXmlAttribute attribute in extentElement.GetAttributes())
+                        {
+                            if (attribute.LocalName == "cx" && double.TryParse(attribute.Value, out double cx) && cx > 0)
+                            {
+                                widthPt = cx / 12700.0;
+                                break;
+                            }
+                        }
+                    }
+                    FlushSpans(false);
+                    layout.DrawImage(bytes, widthPt, 620, align);
+                    defaultSpacingBefore = 0;
+                    hasContent = true;
+                    drewImage = true;
+                }
+                if (drewImage)
+                    continue;
+            }
+
+            RunProperties? rPr = run.RunProperties;
+            bool bold = isHeadingStyle || WordOn(rPr?.Bold);
+            bool italic = WordOn(rPr?.Italic);
+            double fontSize = baseFontSize;
+            string sizeAttr = WordAttr(rPr?.FontSize, "val");
+            if (!isHeadingStyle && double.TryParse(sizeAttr, out double halfPoints) && halfPoints > 0)
+                fontSize = Math.Clamp(halfPoints / 2.0, 6, 72);
+
+            XColor color = XColor.FromArgb(0, 0, 0);
+            XColor? parsedColor = ParseHexColor(WordAttr(rPr?.Color, "val"));
+            if (parsedColor.HasValue)
+                color = parsedColor.Value;
+
+            string family = "";
+            RunFonts? runFonts = rPr?.RunFonts;
+            if (runFonts is not null)
+            {
+                string probe = string.Concat(run.Descendants<Text>().Select(t => t.Text));
+                family = probe.Any(PdfTextService.IsCjk) ? WordAttr(runFonts, "eastAsia") : WordAttr(runFonts, "ascii");
+            }
+            bool mono = family.Equals("Consolas", StringComparison.OrdinalIgnoreCase) ||
+                        family.Equals("Courier New", StringComparison.OrdinalIgnoreCase);
+
+            var sb = new StringBuilder();
+            foreach (OpenXmlElement el in run.ChildElements)
+            {
+                switch (el.LocalName)
+                {
+                    case "t":
+                        sb.Append(el.InnerText);
+                        break;
+                    case "tab":
+                        sb.Append("    ");
+                        break;
+                    case "br":
+                        if (WordAttr(el, "type").Equals("page", StringComparison.OrdinalIgnoreCase))
+                        {
+                            FlushSpans(false);
+                            layout.PageBreak();
+                            defaultSpacingBefore = 0;
+                        }
+                        else
+                        {
+                            sb.Append('\n');
+                        }
+                        break;
+                    case "cr":
+                        sb.Append('\n');
+                        break;
+                    case "noBreakHyphen":
+                        sb.Append('-');
+                        break;
+                }
+            }
+
+            string text = sb.ToString();
+            if (text.Length == 0)
+                continue;
+            if (text.Any(c => !char.IsWhiteSpace(c)))
+                hasContent = true;
+
+            var span = new PdfTextSpan
+            {
+                Text = text,
+                FontSize = fontSize,
+                Bold = bold,
+                Italic = italic,
+                Mono = mono,
+                Color = color,
+                FontFamily = family.Length > 0 ? family : null,
+            };
+            if (spans.Count > 0 && SameSpanStyle(spans[^1], span))
+                spans[^1].Text += span.Text;
+            else
+                spans.Add(span);
+        }
+
+        if (isList && pPr?.NumberingProperties is not null)
+        {
+            string label = numbering.GetLabel(pPr.NumberingProperties);
+            if (label.Length > 0)
+            {
+                var prefix = new PdfTextSpan { Text = label + "  ", FontSize = baseFontSize, Bold = isHeadingStyle };
+                if (spans.Count > 0)
+                {
+                    prefix.FontSize = spans[0].FontSize;
+                    prefix.Bold = spans[0].Bold;
+                    prefix.Italic = spans[0].Italic;
+                    prefix.Color = spans[0].Color;
+                    prefix.FontFamily = spans[0].FontFamily;
+                    prefix.Mono = spans[0].Mono;
+                }
+                spans.Insert(0, prefix);
+                hasContent = true;
+            }
+        }
+
+        if (!hasContent)
+        {
+            if (spans.Count > 0)
+                FlushSpans(true);
+            else
+                layout.AddSpace(10);
+            return;
+        }
+
+        FlushSpans(pendingLastSpacing);
     }
+
+    private static bool SameSpanStyle(PdfTextSpan a, PdfTextSpan b) =>
+        Math.Abs(a.FontSize - b.FontSize) < 0.01 &&
+        a.Bold == b.Bold &&
+        a.Italic == b.Italic &&
+        a.Mono == b.Mono &&
+        a.Color == b.Color &&
+        string.Equals(a.FontFamily, b.FontFamily, StringComparison.OrdinalIgnoreCase);
 
     private static void RenderWordTable(PdfLayout layout, Table table)
     {
-        var rows = new List<List<string>>();
+        var weights = new List<double>();
+        OpenXmlElement? grid = table.ChildElements.FirstOrDefault(c => c.LocalName == "tblGrid");
+        if (grid is not null)
+        {
+            foreach (OpenXmlElement gridCol in grid.ChildElements.Where(c => c.LocalName == "gridCol"))
+            {
+                double w = double.TryParse(WordAttr(gridCol, "w"), out double parsed) && parsed > 0 ? parsed : 2400;
+                weights.Add(w);
+            }
+        }
+
+        var rows = new List<IReadOnlyList<PdfCell>>();
         foreach (TableRow row in table.Elements<TableRow>())
         {
-            var cells = new List<string>();
+            var cells = new List<PdfCell>();
             foreach (TableCell cell in row.Elements<TableCell>())
             {
                 var cellTexts = new List<string>();
                 foreach (Paragraph paragraph in cell.Elements<Paragraph>())
                 {
-                    string text = CollectParagraphText(paragraph).Trim();
+                    string text = CollectParagraphText(paragraph).Replace("\r", "").Trim();
                     if (text.Length > 0)
                         cellTexts.Add(text);
                 }
-                cells.Add(string.Join("\n", cellTexts));
+
+                OpenXmlElement? tcPr = cell.ChildElements.FirstOrDefault(c => c.LocalName == "tcPr");
+                int colSpan = 1;
+                OpenXmlElement? gridSpanEl = tcPr?.ChildElements.FirstOrDefault(c => c.LocalName == "gridSpan");
+                if (gridSpanEl is not null && int.TryParse(WordAttr(gridSpanEl, "val"), out int parsedSpan) && parsedSpan > 0)
+                    colSpan = parsedSpan;
+
+                XColor? fill = null;
+                OpenXmlElement? shd = tcPr?.ChildElements.FirstOrDefault(c => c.LocalName == "shd");
+                if (shd is not null)
+                    fill = ParseHexColor(WordAttr(shd, "fill"));
+
+                cells.Add(new PdfCell
+                {
+                    Text = string.Join("\n", cellTexts),
+                    ColSpan = colSpan,
+                    Fill = fill,
+                    FontSize = 10,
+                });
             }
             rows.Add(cells);
         }
+
         if (rows.Count > 0)
-            layout.DrawTable(rows, 10, boldFirstRow: false);
+            layout.DrawTable(rows, weights.Count > 0 ? weights : null, 10);
+    }
+
+    private sealed class WordNumbering
+    {
+        private readonly Dictionary<string, Dictionary<int, (string Format, string Text, int Start)>> _levels = new();
+        private readonly Dictionary<string, string> _numToAbstract = new();
+        private readonly Dictionary<(string NumId, int Level), int> _counters = new();
+
+        public WordNumbering(MainDocumentPart mainPart)
+        {
+            OpenXmlElement? numbering = mainPart.NumberingDefinitionsPart?.Numbering;
+            if (numbering is null)
+                return;
+
+            foreach (OpenXmlElement abstractNum in numbering.ChildElements.Where(c => c.LocalName == "abstractNum"))
+            {
+                string id = WordAttr(abstractNum, "abstractNumId");
+                if (id.Length == 0)
+                    continue;
+                var levels = new Dictionary<int, (string, string, int)>();
+                foreach (OpenXmlElement lvl in abstractNum.ChildElements.Where(c => c.LocalName == "lvl"))
+                {
+                    int ilvl = int.TryParse(WordAttr(lvl, "ilvl"), out int parsedLv) ? parsedLv : 0;
+                    string fmt = WordAttr(lvl.ChildElements.FirstOrDefault(c => c.LocalName == "numFmt"), "val");
+                    string txt = WordAttr(lvl.ChildElements.FirstOrDefault(c => c.LocalName == "lvlText"), "val");
+                    int start = int.TryParse(WordAttr(lvl.ChildElements.FirstOrDefault(c => c.LocalName == "start"), "val"), out int parsedStart) ? parsedStart : 1;
+                    levels[ilvl] = (fmt.Length == 0 ? "decimal" : fmt, txt, start);
+                }
+                _levels[id] = levels;
+            }
+
+            foreach (OpenXmlElement num in numbering.ChildElements.Where(c => c.LocalName == "num"))
+            {
+                string numId = WordAttr(num, "numId");
+                string absId = WordAttr(num.ChildElements.FirstOrDefault(c => c.LocalName == "abstractNumId"), "val");
+                if (numId.Length > 0 && absId.Length > 0)
+                    _numToAbstract[numId] = absId;
+            }
+        }
+
+        public string GetLabel(OpenXmlElement? numberingProperties)
+        {
+            if (numberingProperties is null)
+                return "";
+            string numId = WordAttr(numberingProperties.ChildElements.FirstOrDefault(c => c.LocalName == "numId"), "val");
+            int level = int.TryParse(WordAttr(numberingProperties.ChildElements.FirstOrDefault(c => c.LocalName == "ilvl"), "val"), out int lv) ? lv : 0;
+            return GetLabel(numId, level);
+        }
+
+        public string GetLabel(string numId, int level)
+        {
+            if (numId.Length == 0 || !_numToAbstract.TryGetValue(numId, out string? absId) || !_levels.TryGetValue(absId, out var levels))
+                return "•";
+            if (!levels.TryGetValue(level, out var info))
+                info = ("bullet", "•", 1);
+            if (info.Format.Equals("bullet", StringComparison.OrdinalIgnoreCase))
+                return "•";
+
+            var key = (numId, level);
+            _counters.TryGetValue(key, out int current);
+            current++;
+            _counters[key] = current;
+            foreach (var k in _counters.Keys.Where(x => x.NumId == numId && x.Level > level).ToList())
+                _counters.Remove(k);
+
+            int number = current + Math.Max(1, info.Start) - 1;
+            string value = FormatNumber(info.Format, number);
+            string text = info.Text.Length > 0 ? info.Text : "%1.";
+            for (int i = 0; i < 9; i++)
+            {
+                string token = "%" + (i + 1);
+                if (!text.Contains(token))
+                    continue;
+                if (i == level)
+                {
+                    text = text.Replace(token, value);
+                }
+                else
+                {
+                    _counters.TryGetValue((numId, i), out int c);
+                    if (c <= 0)
+                        c = 1;
+                    text = text.Replace(token, c.ToString());
+                }
+            }
+            return text;
+        }
+
+        private static string FormatNumber(string format, int number)
+        {
+            return format.ToLowerInvariant() switch
+            {
+                "lowerletter" => ToLetters(number).ToLowerInvariant(),
+                "upperletter" => ToLetters(number),
+                "lowerroman" => ToRoman(number).ToLowerInvariant(),
+                "upperroman" => ToRoman(number),
+                "decimalzero" => number.ToString("00"),
+                _ => number.ToString(),
+            };
+        }
+
+        private static string ToLetters(int number)
+        {
+            var sb = new StringBuilder();
+            while (number > 0)
+            {
+                number--;
+                sb.Insert(0, (char)('A' + number % 26));
+                number /= 26;
+            }
+            return sb.ToString();
+        }
+
+        private static string ToRoman(int number)
+        {
+            int[] values = { 1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1 };
+            string[] symbols = { "M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I" };
+            var sb = new StringBuilder();
+            for (int i = 0; i < values.Length; i++)
+            {
+                while (number >= values[i])
+                {
+                    sb.Append(symbols[i]);
+                    number -= values[i];
+                }
+            }
+            return sb.ToString();
+        }
     }
 
     // ------------------------------------------------------------------ HTML → PDF
@@ -858,10 +1711,31 @@ public static class PdfCreateService
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-            string? edge = FindEdge();
             bool printed = false;
+            string? renderError = null;
+            try
+            {
+                if (WebView2HtmlPrinter.TryConvert(inputPath, outputPath, 30000, ct, out string? webViewError))
+                {
+                    printed = true;
+                }
+                else
+                {
+                    renderError = webViewError;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                renderError = ex.Message;
+            }
 
-            if (edge is not null)
+            string? edge = printed ? null : FindEdge();
+
+            if (!printed && edge is not null)
             {
                 string tempDir = Path.Combine(Path.GetTempPath(), "PdfConverterEdge_" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(tempDir);
@@ -930,8 +1804,8 @@ public static class PdfCreateService
                 try { File.Delete(outputPath); } catch { }
             }
 
-            outcome.Warnings.Add(edge is null
-                ? "未找到 Microsoft Edge 浏览器，已回退为纯文本排版的 PDF。"
+            outcome.Warnings.Add(renderError is not null && edge is null
+                ? "浏览器高保真渲染不可用，已回退为纯文本排版的 PDF。"
                 : "Edge 打印失败，已回退为纯文本排版的 PDF。");
 
             string html = File.ReadAllText(inputPath);

@@ -52,6 +52,8 @@ public static class PdfTextService
             int fontSizeCount = 0;
             int boldCount = 0;
             int letterCount = 0;
+            double colorR = 0, colorG = 0, colorB = 0;
+            int colorCount = 0;
 
             foreach (Letter letter in word.Letters)
             {
@@ -69,11 +71,33 @@ public static class PdfTextService
                 {
                     boldCount++;
                 }
+                try
+                {
+                    if (letter.Color is not null)
+                    {
+                        var (r, g, b) = letter.Color.ToRGBValues();
+                        colorR += Math.Clamp(r, 0, 1);
+                        colorG += Math.Clamp(g, 0, 1);
+                        colorB += Math.Clamp(b, 0, 1);
+                        colorCount++;
+                    }
+                }
+                catch
+                {
+                    // 忽略无法解析的颜色
+                }
             }
 
             double fontSize = fontSizeCount > 0 ? fontSizeSum / fontSizeCount : Math.Max(6, box.Height * 0.8);
             if (fontSize < 2)
                 fontSize = Math.Max(6, box.Height * 0.8);
+
+            RgbColor wordColor = colorCount > 0
+                ? new RgbColor(
+                    (byte)Math.Clamp(Math.Round(colorR / colorCount * 255), 0, 255),
+                    (byte)Math.Clamp(Math.Round(colorG / colorCount * 255), 0, 255),
+                    (byte)Math.Clamp(Math.Round(colorB / colorCount * 255), 0, 255))
+                : RgbColor.Black;
 
             words.Add(new TextWord
             {
@@ -84,6 +108,7 @@ public static class PdfTextService
                 Top = box.Top,
                 FontSize = fontSize,
                 IsBold = letterCount > 0 && boldCount * 2 >= letterCount,
+                Color = wordColor,
             });
         }
 
@@ -135,6 +160,7 @@ public static class PdfTextService
             int sizeWeight = 0;
             int boldWeight = 0;
             int totalWeight = 0;
+            double colorWeightR = 0, colorWeightG = 0, colorWeightB = 0;
 
             foreach (TextWord word in ordered)
             {
@@ -161,6 +187,9 @@ public static class PdfTextService
                 totalWeight += weight;
                 if (word.IsBold)
                     boldWeight += weight;
+                colorWeightR += word.Color.R * weight;
+                colorWeightG += word.Color.G * weight;
+                colorWeightB += word.Color.B * weight;
                 previous = word;
             }
 
@@ -175,9 +204,33 @@ public static class PdfTextService
             line.Top = ordered.Max(w => w.Top);
             line.FontSize = sizeWeight > 0 ? weightedSize / sizeWeight : 11;
             line.IsBold = totalWeight > 0 && boldWeight * 2 >= totalWeight;
+            line.Color = totalWeight > 0
+                ? new RgbColor(
+                    (byte)Math.Clamp(Math.Round(colorWeightR / totalWeight), 0, 255),
+                    (byte)Math.Clamp(Math.Round(colorWeightG / totalWeight), 0, 255),
+                    (byte)Math.Clamp(Math.Round(colorWeightB / totalWeight), 0, 255))
+                : RgbColor.Black;
             line.Words.Clear();
             line.Words.AddRange(ordered);
             textPage.Lines.Add(line);
+        }
+
+        if (textPage.Lines.Count > 0)
+        {
+            double contentLeft = textPage.Lines.Min(l => l.Left);
+            double contentRight = textPage.Lines.Max(l => l.Right);
+            double pageWidth = textPage.Width > 10 ? textPage.Width : 595;
+            foreach (TextLine line in textPage.Lines)
+            {
+                double width = line.Right - line.Left;
+                double center = (line.Left + line.Right) / 2;
+                if (width < pageWidth * 0.78 && Math.Abs(center - pageWidth / 2) < 14 && line.Left > contentLeft + 12)
+                    line.Align = PdfLineAlign.Center;
+                else if (Math.Abs(line.Right - contentRight) < 6 && line.Left > contentLeft + pageWidth * 0.22 && width < pageWidth * 0.85)
+                    line.Align = PdfLineAlign.Right;
+                else
+                    line.Align = PdfLineAlign.Left;
+            }
         }
 
         return textPage;
@@ -280,47 +333,43 @@ public static class PdfTextService
         var outcome = new FileOutcome { InputFile = pdfPath };
         try
         {
-            List<TextPage> pages = ExtractPages(pdfPath, options.PageRange, ct);
+            int totalPages = PdfRenderService.GetPageCount(pdfPath);
+            var pages = PageRangeParser.Parse(options.PageRange, totalPages);
+            Directory.CreateDirectory(options.OutputDirectory);
+
+            string baseName = Path.GetFileNameWithoutExtension(pdfPath);
             var sb = new StringBuilder();
             sb.AppendLine("<!DOCTYPE html>");
             sb.AppendLine("<html lang=\"zh-CN\">");
             sb.AppendLine("<head>");
             sb.AppendLine("<meta charset=\"utf-8\">");
-            sb.AppendLine($"<title>{WebUtility.HtmlEncode(Path.GetFileNameWithoutExtension(pdfPath))}</title>");
+            sb.AppendLine($"<title>{WebUtility.HtmlEncode(baseName)}</title>");
             sb.AppendLine("<style>");
-            sb.AppendLine("body{margin:0;padding:24px;background:#eceff1;color:#222;font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;line-height:1.7;}");
-            sb.AppendLine(".page{max-width:820px;margin:0 auto 24px;background:#fff;padding:40px 48px;box-shadow:0 2px 10px rgba(0,0,0,.12);}");
-            sb.AppendLine(".page-no{color:#90a4ae;font-size:12px;margin-bottom:12px;border-bottom:1px solid #eee;padding-bottom:6px;}");
-            sb.AppendLine(".page p{margin:0 0 8px;white-space:pre-wrap;}");
+            sb.AppendLine("body{margin:0;padding:24px;background:#eceff1;font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;}");
+            sb.AppendLine(".page{max-width:900px;margin:0 auto 28px;background:#fff;padding:18px 18px 14px;box-shadow:0 2px 12px rgba(0,0,0,.14);border-radius:6px;}");
+            sb.AppendLine(".page .no{color:#90a4ae;font-size:12px;margin-bottom:8px;}");
+            sb.AppendLine(".page img{display:block;width:100%;height:auto;border:1px solid #e0e0e0;}");
             sb.AppendLine("</style>");
             sb.AppendLine("</head>");
             sb.AppendLine("<body>");
 
-            bool anyText = false;
             for (int i = 0; i < pages.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                TextPage page = pages[i];
-                if (page.HasText)
-                    anyText = true;
+                int pageNumber = pages[i];
+                byte[] png = PdfRenderService.RenderPagePng(pdfPath, pageNumber - 1, 144);
+                string base64 = Convert.ToBase64String(png);
                 sb.AppendLine("<section class=\"page\">");
-                sb.AppendLine($"<div class=\"page-no\">第 {page.PageNumber} 页</div>");
-                foreach (TextLine line in page.Lines)
-                    sb.AppendLine($"<p>{WebUtility.HtmlEncode(line.Text)}</p>");
+                sb.AppendLine($"<div class=\"no\">第 {pageNumber} 页</div>");
+                sb.AppendLine($"<img alt=\"第 {pageNumber} 页\" src=\"data:image/png;base64,{base64}\">");
                 sb.AppendLine("</section>");
                 percent?.Report((int)Math.Round((i + 1) * 100.0 / pages.Count));
             }
 
-            if (!anyText)
-                outcome.Warnings.Add("未检测到可提取的文字层（可能是扫描版 PDF，本工具不含 OCR）。");
-
             sb.AppendLine("</body>");
             sb.AppendLine("</html>");
 
-            Directory.CreateDirectory(options.OutputDirectory);
-            string outPath = OutputPathHelper.GetUniquePath(
-                options.OutputDirectory,
-                Path.GetFileNameWithoutExtension(pdfPath) + ".html");
+            string outPath = OutputPathHelper.GetUniquePath(options.OutputDirectory, baseName + ".html");
             File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
             outcome.OutputFiles.Add(outPath);
             outcome.Success = true;
@@ -381,6 +430,8 @@ public static class PdfTextService
                     TextLine? previousLine = null;
                     double paragraphFontSize = bodyFontSize;
                     bool paragraphBold = false;
+                    RgbColor paragraphColor = RgbColor.Black;
+                    PdfLineAlign paragraphAlign = PdfLineAlign.Left;
 
                     void FlushParagraph()
                     {
@@ -391,35 +442,57 @@ public static class PdfTextService
                         bool heading = size >= bodyFontSize * 1.35;
                         if (heading)
                             size = Math.Clamp(size * 1.05, 14, 28);
-
-                        var paragraph = new W.Paragraph();
-                        var pPr = new W.ParagraphProperties();
-                        if (heading)
-                        {
-                            pPr.Append(new W.SpacingBetweenLines { Before = "240", After = "120", Line = "320", LineRule = W.LineSpacingRuleValues.Auto });
-                        }
-                        else
-                        {
-                            pPr.Append(new W.SpacingBetweenLines { After = "80", Line = "340", LineRule = W.LineSpacingRuleValues.Auto });
-                        }
-                        pPr.Append(new W.Indentation { FirstLine = "0" });
-
-                        var run = new W.Run();
-                        var rPr = new W.RunProperties();
-                        rPr.Append(new W.RunFonts { Ascii = "Calibri", HighAnsi = "Calibri", EastAsia = "Microsoft YaHei" });
-                        if (bold)
-                            rPr.Append(new W.Bold());
-                        rPr.Append(new W.FontSize { Val = ((int)Math.Round(size * 2)).ToString() });
-                        run.Append(rPr);
-                        run.Append(new W.Text(paragraphText.ToString()) { Space = SpaceProcessingModeValues.Preserve });
-                        paragraph.Append(pPr, run);
-                        body.Append(paragraph);
-
+                        body.Append(MakeWordParagraph(
+                            paragraphText.ToString(),
+                            size,
+                            bold,
+                            false,
+                            paragraphColor,
+                            paragraphAlign,
+                            heading));
                         paragraphText.Clear();
                     }
 
-                    foreach (TextLine line in page.Lines)
+                    var lines = page.Lines;
+                    int index = 0;
+                    while (index < lines.Count)
                     {
+                        TextLine line = lines[index];
+                        var cells = SplitLineIntoCellPositions(line);
+                        if (cells.Count >= 2)
+                        {
+                            var groupRows = new List<(List<PdfCellPos> Cells, bool Bold)> { (cells, line.IsBold) };
+                            int j = index + 1;
+                            while (j < lines.Count)
+                            {
+                                var nextCells = SplitLineIntoCellPositions(lines[j]);
+                                if (nextCells.Count != cells.Count)
+                                    break;
+                                bool aligned = true;
+                                for (int c = 0; c < cells.Count; c++)
+                                {
+                                    if (Math.Abs(nextCells[c].X - cells[c].X) > 35)
+                                    {
+                                        aligned = false;
+                                        break;
+                                    }
+                                }
+                                if (!aligned)
+                                    break;
+                                groupRows.Add((nextCells, lines[j].IsBold));
+                                j++;
+                            }
+                            if (groupRows.Count >= 2)
+                            {
+                                FlushParagraph();
+                                previousLine = null;
+                                var tableRows = groupRows.Select(g => g.Cells.Select(c => c.Text).ToList()).ToList();
+                                AppendWordTable(body, tableRows, groupRows[0].Bold);
+                                index = j;
+                                continue;
+                            }
+                        }
+
                         bool heading = line.FontSize >= bodyFontSize * 1.35;
                         bool startNew = previousLine is null;
                         if (!startNew)
@@ -435,6 +508,8 @@ public static class PdfTextService
                                 if (gap > tolerance ||
                                     Math.Abs(line.FontSize - previousLine.FontSize) > Math.Max(1.5, line.FontSize * 0.25) ||
                                     line.IsBold != previousLine.IsBold ||
+                                    line.Align != paragraphAlign ||
+                                    ColorDistance(line.Color, paragraphColor) > 90 ||
                                     line.Left - previousLine.Left > Math.Max(8, line.FontSize * 1.2))
                                 {
                                     startNew = true;
@@ -447,6 +522,8 @@ public static class PdfTextService
                             FlushParagraph();
                             paragraphFontSize = line.FontSize;
                             paragraphBold = line.IsBold;
+                            paragraphColor = line.Color;
+                            paragraphAlign = line.Align;
                         }
 
                         if (paragraphText.Length > 0)
@@ -461,14 +538,12 @@ public static class PdfTextService
                             FlushParagraph();
                             previousLine = null;
                         }
+                        index++;
                     }
                     FlushParagraph();
 
                     if (i < pages.Count - 1)
-                    {
-                        // 页面之间保留一个空段落作为间隔
                         body.Append(new W.Paragraph(new W.Run(new W.Text(""))));
-                    }
 
                     percent?.Report((int)Math.Round((i + 1) * 100.0 / pages.Count));
                 }
@@ -489,6 +564,152 @@ public static class PdfTextService
             outcome.Error = PdfRenderService.DescribeError(ex);
         }
         return outcome;
+    }
+
+    private static int ColorDistance(RgbColor a, RgbColor b) =>
+        Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B);
+
+    private static W.Paragraph MakeWordParagraph(
+        string text,
+        double fontSizePt,
+        bool bold,
+        bool italic,
+        RgbColor color,
+        PdfLineAlign align,
+        bool heading)
+    {
+        var pPr = new W.ParagraphProperties();
+        pPr.Append(new W.SpacingBetweenLines
+        {
+            Before = heading ? "240" : "0",
+            After = heading ? "120" : "80",
+            Line = heading ? "320" : "340",
+            LineRule = W.LineSpacingRuleValues.Auto,
+        });
+        if (align == PdfLineAlign.Center)
+            pPr.Append(new W.Justification { Val = W.JustificationValues.Center });
+        else if (align == PdfLineAlign.Right)
+            pPr.Append(new W.Justification { Val = W.JustificationValues.Right });
+
+        var rPr = new W.RunProperties();
+        rPr.Append(new W.RunFonts { Ascii = "Calibri", HighAnsi = "Calibri", EastAsia = "Microsoft YaHei" });
+        if (bold)
+            rPr.Append(new W.Bold());
+        if (italic)
+            rPr.Append(new W.Italic());
+        string colorHex = $"{color.R:X2}{color.G:X2}{color.B:X2}";
+        if (!colorHex.Equals("000000", StringComparison.OrdinalIgnoreCase))
+            rPr.Append(new W.Color { Val = colorHex });
+        rPr.Append(new W.FontSize { Val = ((int)Math.Round(fontSizePt * 2)).ToString() });
+
+        var run = new W.Run(rPr, new W.Text(text) { Space = SpaceProcessingModeValues.Preserve });
+        return new W.Paragraph(pPr, run);
+    }
+
+    private static void AppendWordTable(W.Body body, List<List<string>> rows, bool boldFirstRow)
+    {
+        if (rows.Count == 0)
+            return;
+        int maxColumns = rows.Max(r => r.Count);
+        if (maxColumns == 0)
+            return;
+
+        int cellWidthDxa = Math.Max(1200, 9000 / maxColumns);
+        var table = new W.Table();
+        var tableProperties = new W.TableProperties(
+            new W.TableWidth { Width = "0", Type = W.TableWidthUnitValues.Auto },
+            new W.TableBorders(
+                new W.TopBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" },
+                new W.LeftBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" },
+                new W.BottomBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" },
+                new W.RightBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" },
+                new W.InsideHorizontalBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" },
+                new W.InsideVerticalBorder { Val = W.BorderValues.Single, Size = 4, Color = "999999" }));
+        var grid = new W.TableGrid();
+        for (int c = 0; c < maxColumns; c++)
+            grid.Append(new W.GridColumn { Width = cellWidthDxa.ToString() });
+        table.Append(tableProperties, grid);
+
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var row = new W.TableRow();
+            bool bold = boldFirstRow && r == 0;
+            for (int c = 0; c < maxColumns; c++)
+            {
+                string cellText = c < rows[r].Count ? rows[r][c] : "";
+                var cell = new W.TableCell(new W.TableCellProperties(
+                    new W.TableCellWidth { Width = cellWidthDxa.ToString(), Type = W.TableWidthUnitValues.Dxa }));
+                string[] cellLines = cellText.Replace("\r", "").Split('\n');
+                if (cellLines.Length == 0)
+                    cellLines = new[] { "" };
+                foreach (string lineText in cellLines)
+                {
+                    cell.Append(MakeWordParagraph(lineText, 10, bold, false, RgbColor.Black, PdfLineAlign.Left, false));
+                }
+                row.Append(cell);
+            }
+            table.Append(row);
+        }
+
+        body.Append(table);
+        body.Append(new W.Paragraph());
+    }
+
+    private sealed record PdfCellPos(string Text, double X, double Right, bool Bold);
+
+    private static List<PdfCellPos> SplitLineIntoCellPositions(TextLine line)
+    {
+        var cells = new List<PdfCellPos>();
+        var sb = new StringBuilder();
+        TextWord? previous = null;
+        double cellStart = 0;
+        double cellRight = 0;
+        int boldWeight = 0;
+        int totalWeight = 0;
+        double threshold = Math.Max(6.0, line.FontSize * 0.8);
+
+        void Flush()
+        {
+            string text = sb.ToString().Trim();
+            if (text.Length > 0)
+                cells.Add(new PdfCellPos(text, cellStart, cellRight, totalWeight > 0 && boldWeight * 2 >= totalWeight));
+            sb.Clear();
+            boldWeight = 0;
+            totalWeight = 0;
+        }
+
+        foreach (TextWord word in line.Words.OrderBy(w => w.Left))
+        {
+            if (previous is not null)
+            {
+                double gap = word.Left - previous.Right;
+                if (gap > threshold)
+                {
+                    Flush();
+                    cellStart = word.Left;
+                }
+                else if (gap > Math.Max(1.0, line.FontSize * 0.15))
+                {
+                    char last = sb.Length > 0 ? sb[^1] : ' ';
+                    char first = word.Text.Length > 0 ? word.Text[0] : ' ';
+                    if (!IsCjk(last) && !IsCjk(first))
+                        sb.Append(' ');
+                }
+            }
+            else
+            {
+                cellStart = word.Left;
+            }
+            sb.Append(word.Text);
+            int weight = Math.Max(1, word.Text.Length);
+            totalWeight += weight;
+            if (word.IsBold)
+                boldWeight += weight;
+            cellRight = word.Right;
+            previous = word;
+        }
+        Flush();
+        return cells;
     }
 
     private static void AppendJoined(StringBuilder sb, string next)
@@ -597,34 +818,68 @@ public static class PdfTextService
                 var sheetData = new S.SheetData();
                 worksheetPart.Worksheet = new S.Worksheet(columns, sheetData);
 
-                uint rowIndex = 1;
-                int processed = 0;
-                int totalLines = Math.Max(1, pages.Sum(p => p.Lines.Count));
+                // 先按页面内所有单元格的横向起点聚类出列位置，再对齐输出到同一列
+                var perLineCells = new List<List<PdfCellPos>>();
                 foreach (TextPage page in pages)
                 {
                     foreach (TextLine line in page.Lines)
                     {
                         ct.ThrowIfCancellationRequested();
-                        List<string> cells = SplitLineIntoColumns(line);
-                        var row = new S.Row { RowIndex = rowIndex };
-                        for (int c = 0; c < cells.Count; c++)
-                        {
-                            if (string.IsNullOrEmpty(cells[c]))
-                                continue;
-                            var text = new S.Text(cells[c]) { Space = SpaceProcessingModeValues.Preserve };
-                            row.Append(new S.Cell
-                            {
-                                CellReference = ColumnLetter(c + 1) + rowIndex,
-                                DataType = S.CellValues.InlineString,
-                                InlineString = new S.InlineString(text),
-                            });
-                        }
-                        sheetData.Append(row);
-                        rowIndex++;
-                        processed++;
-                        if (processed % 20 == 0)
-                            percent?.Report((int)Math.Round(processed * 100.0 / totalLines));
+                        perLineCells.Add(SplitLineIntoCellPositions(line));
                     }
+                }
+                var allStarts = perLineCells.SelectMany(c => c).Select(c => c.X).OrderBy(x => x).ToList();
+                var columnCenters = new List<double>();
+                foreach (double x in allStarts)
+                {
+                    if (columnCenters.Count == 0 || x - columnCenters[^1] > 18)
+                        columnCenters.Add(x);
+                }
+
+                uint rowIndex = 1;
+                int processed = 0;
+                int totalLines = Math.Max(1, perLineCells.Count);
+                foreach (List<PdfCellPos> cells in perLineCells)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var row = new S.Row { RowIndex = rowIndex };
+                    var perColumn = new Dictionary<int, string>();
+                    foreach (PdfCellPos cell in cells)
+                    {
+                        if (string.IsNullOrEmpty(cell.Text))
+                            continue;
+                        int bestColumn = 0;
+                        double bestDistance = double.MaxValue;
+                        for (int c = 0; c < columnCenters.Count; c++)
+                        {
+                            double distance = Math.Abs(cell.X - columnCenters[c]);
+                            if (distance < bestDistance)
+                            {
+                                bestDistance = distance;
+                                bestColumn = c;
+                            }
+                        }
+                        if (perColumn.TryGetValue(bestColumn, out string? existing))
+                            perColumn[bestColumn] = existing + " " + cell.Text;
+                        else
+                            perColumn[bestColumn] = cell.Text;
+                    }
+
+                    foreach (var pair in perColumn.OrderBy(p => p.Key))
+                    {
+                        var text = new S.Text(pair.Value) { Space = SpaceProcessingModeValues.Preserve };
+                        row.Append(new S.Cell
+                        {
+                            CellReference = ColumnLetter(pair.Key + 1) + rowIndex,
+                            DataType = S.CellValues.InlineString,
+                            InlineString = new S.InlineString(text),
+                        });
+                    }
+                    sheetData.Append(row);
+                    rowIndex++;
+                    processed++;
+                    if (processed % 20 == 0)
+                        percent?.Report((int)Math.Round(processed * 100.0 / totalLines));
                 }
 
                 var sheets = new S.Sheets();
