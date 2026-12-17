@@ -413,7 +413,7 @@ public static class PptPdfRenderer
             double otherAvail = Math.Max(10, contentW - otherLineOffset);
 
             List<TextToken> tokens = TokenizeParagraph(para, body, fonts);
-            var paraLines = LayoutParagraphLines(gfx, tokens, para, firstAvail, otherAvail, defaultSize);
+            var paraLines = LayoutParagraphLines(gfx, tokens, para, firstAvail, otherAvail, defaultSize, body.WordWrap);
 
             bool first = true;
             foreach (RichLine line in paraLines)
@@ -428,9 +428,10 @@ public static class PptPdfRenderer
                     line.BulletXOffset = marL + indent;
                     PptRun? styleRun = para.Runs.FirstOrDefault(r => r.Text.Length > 0 && r.Text != "\n");
                     double bulletSize = styleRun?.FontSize ?? defaultSize;
-                    line.BulletFont = styleRun is null
-                        ? defaultFont
-                        : fonts.Get(styleRun.FontFamily, bulletSize, styleRun.Bold, styleRun.Italic, (para.BulletChar ?? "•").Any(PdfTextService.IsCjk));
+                    bool bulletCjk = (para.BulletChar ?? "•").Any(PdfTextService.IsCjk);
+                    line.BulletFont = bulletCjk && styleRun is not null
+                        ? fonts.Get(styleRun.FontFamily, bulletSize, styleRun.Bold, styleRun.Italic, true)
+                        : fonts.Get("Arial", bulletSize, styleRun?.Bold ?? false, false, false);
                     line.BulletBrush = new XSolidBrush(ToXColor(styleRun?.Color ?? body.DefaultColor));
                 }
                 first = false;
@@ -557,8 +558,14 @@ public static class PptPdfRenderer
         PptParagraph para,
         double firstAvail,
         double otherAvail,
-        double defaultFontSize)
+        double defaultFontSize,
+        bool wordWrap)
     {
+        if (!wordWrap)
+        {
+            firstAvail = 1_000_000;
+            otherAvail = 1_000_000;
+        }
         var lines = new List<RichLine>();
         RichLine current = NewLine();
         bool hasContent = false;
@@ -815,9 +822,10 @@ public static class PptPdfRenderer
         {
             "Arial", "Arial Black", "Calibri", "Calibri Light", "Times New Roman", "Segoe UI",
             "Georgia", "Verdana", "Consolas", "Courier New", "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC",
+            "楷体", "KaiTi", "仿宋", "FangSong",
         };
 
-        private static readonly string[] CjkCapableFamilies = { "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC" };
+        private static readonly string[] CjkCapableFamilies = { "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC", "楷体", "KaiTi", "仿宋", "FangSong" };
 
         public XFont Get(string? requested, double size, bool bold, bool italic, bool hasCjk)
         {

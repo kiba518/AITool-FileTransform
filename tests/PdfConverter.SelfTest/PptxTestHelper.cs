@@ -13,9 +13,11 @@ internal static class PptxTestHelper
     private static P.ApplicationNonVisualDrawingProperties NvPr(P.PlaceholderValues? phType = null, uint? idx = null)
     {
         var nvPr = new P.ApplicationNonVisualDrawingProperties();
-        if (phType is not null)
+        if (phType is not null || idx.HasValue)
         {
-            var ph = new P.PlaceholderShape { Type = phType.Value };
+            var ph = new P.PlaceholderShape();
+            if (phType is not null)
+                ph.Type = phType.Value;
             if (idx.HasValue)
                 ph.Index = idx.Value;
             nvPr.Append(ph);
@@ -392,6 +394,133 @@ internal static class PptxTestHelper
         </a:theme>
         """;
 
+
+    private static A.RunProperties MakeRunProps(int sizeHundredths, bool bold, string? colorHex, string? typeface)
+    {
+        var rp = new A.RunProperties { FontSize = sizeHundredths, Bold = bold };
+        if (colorHex is not null)
+            rp.Append(new A.SolidFill(new A.RgbColorModelHex { Val = colorHex }));
+        if (typeface is not null)
+        {
+            rp.Append(new A.LatinFont { Typeface = typeface });
+            rp.Append(new A.EastAsianFont { Typeface = typeface });
+        }
+        return rp;
+    }
+
+    /// <summary>生成用于回归测试的 PPTX：版式 showMasterSp=0、标题占位符与版式红底填充、idx 不匹配的内容占位符、楷体项目符号。</summary>
+    public static void CreateLayoutInheritancePptx(string path)
+    {
+        using PresentationDocument document = PresentationDocument.Create(path, PresentationDocumentType.Presentation);
+        PresentationPart presPart = document.AddPresentationPart();
+        var slideIdList = new P.SlideIdList();
+        presPart.Presentation = new P.Presentation(
+            new P.SlideMasterIdList(new P.SlideMasterId { Id = 2147483648U, RelationshipId = "rId1" }),
+            slideIdList,
+            new P.SlideSize { Cx = (Int32Value)12192000, Cy = (Int32Value)6858000, Type = P.SlideSizeValues.Custom },
+            new P.NotesSize { Cx = 6858000L, Cy = 9144000L },
+            new P.DefaultTextStyle());
+
+        SlideMasterPart masterPart = presPart.AddNewPart<SlideMasterPart>("rId1");
+        masterPart.SlideMaster = new P.SlideMaster(
+            new P.CommonSlideData(new P.ShapeTree(
+                new P.NonVisualGroupShapeProperties(
+                    new P.NonVisualDrawingProperties { Id = 1U, Name = "" },
+                    new P.NonVisualGroupShapeDrawingProperties(),
+                    new P.ApplicationNonVisualDrawingProperties()),
+                new P.GroupShapeProperties(new A.TransformGroup()),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 20U, Name = "MasterBar" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr()),
+                    new P.ShapeProperties(
+                        new A.Transform2D(new A.Offset { X = 0, Y = 6400000 }, new A.Extents { Cx = 12192000, Cy = 250000 }),
+                        new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle },
+                        new A.SolidFill(new A.SchemeColor { Val = A.SchemeColorValues.Accent1 }))))),
+            new P.ColorMap
+            {
+                Background1 = A.ColorSchemeIndexValues.Light1,
+                Text1 = A.ColorSchemeIndexValues.Dark1,
+                Background2 = A.ColorSchemeIndexValues.Light2,
+                Text2 = A.ColorSchemeIndexValues.Dark2,
+                Accent1 = A.ColorSchemeIndexValues.Accent1,
+                Accent2 = A.ColorSchemeIndexValues.Accent2,
+                Accent3 = A.ColorSchemeIndexValues.Accent3,
+                Accent4 = A.ColorSchemeIndexValues.Accent4,
+                Accent5 = A.ColorSchemeIndexValues.Accent5,
+                Accent6 = A.ColorSchemeIndexValues.Accent6,
+                Hyperlink = A.ColorSchemeIndexValues.Hyperlink,
+                FollowedHyperlink = A.ColorSchemeIndexValues.FollowedHyperlink,
+            });
+        masterPart.SlideMaster.AppendChild(new P.SlideLayoutIdList(new P.SlideLayoutId { Id = 2147483649U, RelationshipId = "rId1" }));
+
+        SlideLayoutPart layoutPart = masterPart.AddNewPart<SlideLayoutPart>("rId1");
+        // 版式标题占位符：带位置与红色填充；版式内容占位符：无 type、idx=1
+        layoutPart.SlideLayout = new P.SlideLayout(
+            new P.CommonSlideData(new P.ShapeTree(
+                new P.NonVisualGroupShapeProperties(
+                    new P.NonVisualDrawingProperties { Id = 1U, Name = "" },
+                    new P.NonVisualGroupShapeDrawingProperties(),
+                    new P.ApplicationNonVisualDrawingProperties()),
+                new P.GroupShapeProperties(new A.TransformGroup()),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 2U, Name = "LayoutTitle" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr(P.PlaceholderValues.Title)),
+                    new P.ShapeProperties(
+                        new A.Transform2D(new A.Offset { X = 700000, Y = 450000 }, new A.Extents { Cx = 10600000, Cy = 1000000 }),
+                        new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle },
+                        new A.SolidFill(new A.RgbColorModelHex { Val = "C00000" }))),
+                new P.Shape(
+                    new P.NonVisualShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 3U, Name = "LayoutBody" },
+                        new P.NonVisualShapeDrawingProperties(),
+                        NvPr(null, 1U)),
+                    new P.ShapeProperties(new A.Transform2D(new A.Offset { X = 800000, Y = 1800000 }, new A.Extents { Cx = 9000000, Cy = 3000000 }))))) { Name = "Blank" },
+            new P.ColorMapOverride(new A.MasterColorMapping()))
+        {
+            Type = P.SlideLayoutValues.Blank,
+            Preserve = true,
+            ShowMasterShapes = false,
+        };
+        layoutPart.AddPart(masterPart);
+
+        ThemePart themePart = masterPart.AddNewPart<ThemePart>("rId2");
+        using (var themeWriter = new StreamWriter(themePart.GetStream(FileMode.Create, FileAccess.Write), new UTF8Encoding(false)))
+            themeWriter.Write(ThemeXml);
+
+        SlidePart slide = presPart.AddNewPart<SlidePart>();
+        slide.AddPart(layoutPart, "rId1");
+
+        var titleRun = new A.Run(MakeRunProps(3200, true, "FFFFFF", null), new A.Text("继承红底标题"));
+        var slideTitle = new P.Shape(
+            new P.NonVisualShapeProperties(
+                new P.NonVisualDrawingProperties { Id = 2U, Name = "Title 1" },
+                new P.NonVisualShapeDrawingProperties(),
+                NvPr(P.PlaceholderValues.Title)),
+            new P.ShapeProperties(),
+            MakeTextBody(new A.BodyProperties(), new A.Paragraph(titleRun)));
+
+        var bodyRun1 = new A.Run(MakeRunProps(2400, false, null, "楷体"), new A.Text("版式继承正文第一行"));
+        var bulletPPr = new A.ParagraphProperties();
+        bulletPPr.Append(new A.CharacterBullet { Char = "•" });
+        var bodyRun2 = new A.Run(MakeRunProps(2400, false, null, "楷体"), new A.Text("项目符号正文第二行"));
+        var slideBody = new P.Shape(
+            new P.NonVisualShapeProperties(
+                new P.NonVisualDrawingProperties { Id = 3U, Name = "Content 1" },
+                new P.NonVisualShapeDrawingProperties(),
+                NvPr(null, 13U)),
+            new P.ShapeProperties(),
+            MakeTextBody(new A.BodyProperties(),
+                new A.Paragraph(bodyRun1),
+                new A.Paragraph(bulletPPr, bodyRun2)));
+
+        slide.Slide = MakeSlide(new List<OpenXmlElement> { slideTitle, slideBody });
+        slideIdList.AppendChild(new P.SlideId { Id = 256U, RelationshipId = presPart.GetIdOfPart(slide) });
+        presPart.Presentation.Save();
+    }
 
     public static bool HasColorNear(SKBitmap bmp, int r, int g, int b, int tolerance)
     {

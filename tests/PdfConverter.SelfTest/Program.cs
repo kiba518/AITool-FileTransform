@@ -469,6 +469,24 @@ internal static class Program
         BatchResult rPptOld = RunOp(OperationType.PptToPdf, new[] { fakePpt }, Path.Combine(outputRoot, "PptLegacy"));
         Check("旧版.ppt给出明确错误", rPptOld.FailureCount == 1 && (rPptOld.Outcomes[0].Error ?? "").Contains(".ppt"), rPptOld.Outcomes.FirstOrDefault()?.Error ?? "");
 
+        // 回归：版式占位符 idx 不匹配/版式填充继承/showMasterSp=0/符号字体项目符号
+        string inheritPptx = Path.Combine(inputDir, "inherit.pptx");
+        PptxTestHelper.CreateLayoutInheritancePptx(inheritPptx);
+        BatchResult rInheritPdf = RunOp(OperationType.PptToPdf, new[] { inheritPptx }, Path.Combine(outputRoot, "PptInheritPdf"));
+        string inheritPdfOut = rInheritPdf.AllOutputFiles.FirstOrDefault() ?? "";
+        string inheritText = ExtractPdfText(inheritPdfOut);
+        Check("PPTX占位符按类别匹配并继承版式",
+            rInheritPdf.SuccessCount == 1 && inheritText.Contains("继承红底标题") && inheritText.Contains("版式继承正文第一行") && inheritText.Contains("项目符号正文第二行"),
+            "片段=" + Truncate(inheritText));
+        Check("PPTX项目符号文本完整", inheritText.Contains("•"), "片段=" + Truncate(inheritText));
+
+        BatchResult rInheritImg = RunOp(OperationType.PptToImages, new[] { inheritPptx }, Path.Combine(outputRoot, "PptInheritImg"), o => o.Dpi = 96);
+        using (SKBitmap? inheritBmp = SKBitmap.Decode(rInheritImg.AllOutputFiles.FirstOrDefault() ?? ""))
+        {
+            Check("PPTX版式标题红底继承渲染", inheritBmp != null && PptxTestHelper.HasColorNear(inheritBmp, 192, 0, 0, 25));
+            Check("PPTX版式showMasterSp=0隐藏母版图形", inheritBmp != null && !PptxTestHelper.HasColorNear(inheritBmp, 46, 117, 182, 18));
+        }
+
         BatchResult rPptBadRange = RunOp(OperationType.PptToText, new[] { pptxPath }, Path.Combine(outputRoot, "PptBadRange"), o => o.PageRange = "9");
         Check("PPTX页码范围越界给出提示", rPptBadRange.FailureCount == 1 && (rPptBadRange.Outcomes[0].Error ?? "").Contains("页码范围"), rPptBadRange.Outcomes.FirstOrDefault()?.Error ?? "");
 

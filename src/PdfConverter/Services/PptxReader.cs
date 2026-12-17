@@ -91,8 +91,8 @@ public static class PptxReader
         if (!hasBackground && result.BackgroundImage is null && result.BackgroundFill is null)
             result.BackgroundFill = PptFill.Solid(PptColor.White);
 
-        bool showMasterShapes = AttrBool(slide, "showMasterShapes", true);
-        bool layoutShowMaster = layout is null || AttrBool(layout, "showMasterShapes", true);
+        bool showMasterShapes = AttrBool(slide, "showMasterSp", true);
+        bool layoutShowMaster = layout is null || AttrBool(layout, "showMasterSp", true);
 
         // 母版/版式中的装饰图形（跳过占位符），绘制在幻灯片内容下方
         if (showMasterShapes && layoutShowMaster && master is not null && masterPart is not null)
@@ -478,9 +478,11 @@ public static class PptxReader
             return null;
         OpenXmlElement? latin = Child(rPr, "latin");
         OpenXmlElement? eastAsia = Child(rPr, "ea");
+        OpenXmlElement? sym = Child(rPr, "sym");
         string? latinFace = ctx.ResolveTypeface(Attr(latin, "typeface"));
         string? eaFace = ctx.ResolveTypeface(Attr(eastAsia, "typeface"));
-        return latinFace ?? eaFace;
+        string? symFace = ctx.ResolveTypeface(Attr(sym, "typeface"));
+        return latinFace ?? eaFace ?? symFace;
     }
 
     private static double? ReadSpacing(OpenXmlElement? props, string childName, double fontSize)
@@ -771,6 +773,10 @@ public static class PptxReader
         }
         if (fill is null && fillImage is null && !fillExplicitNone)
             fill = ctx.ResolveFillReference(fillRef);
+        if (fill is null && fillImage is null && !fillExplicitNone && fillRef is null && layoutPh is not null)
+            fill = ReadPlaceholderFill(layoutPh, ctx);
+        if (fill is null && fillImage is null && !fillExplicitNone && fillRef is null && fill is null && masterPh is not null)
+            fill = ReadPlaceholderFill(masterPh, ctx);
 
         // 线条：显式 a:ln 优先，其次 p:style lnRef
         OpenXmlElement? lnEl = spPr is null ? null : Child(spPr, "ln");
@@ -889,6 +895,17 @@ public static class PptxReader
             Text = text,
             IsTitle = isTitle,
         });
+    }
+
+    private static PptFill? ReadPlaceholderFill(P.Shape placeholder, ThemeContext ctx)
+    {
+        OpenXmlElement? spPr = Child(placeholder, "spPr");
+        if (spPr is null)
+            return null;
+        OpenXmlElement? fillEl = spPr.ChildElements.FirstOrDefault(c => c.LocalName is "solidFill" or "gradFill" or "noFill");
+        if (fillEl is null || fillEl.LocalName == "noFill")
+            return null;
+        return fillEl.LocalName == "solidFill" ? ctx.ReadSolidFill(fillEl) : ctx.ReadGradientFill(fillEl);
     }
 
     private static void ParsePicture(OpenXmlElement picture, OpenXmlPart owner, ThemeContext ctx, Affine tf, PptSlide slide, bool skipPlaceholders)
@@ -1108,21 +1125,31 @@ public static class PptxReader
     {
         if (tree is null)
             return null;
-        P.Shape? byType = null;
+        string wantedType = string.IsNullOrEmpty(phType) ? "obj" : phType.ToLowerInvariant();
+        bool wantedTitle = IsTitlePlaceholder(wantedType);
+        P.Shape? exactType = null;
+        P.Shape? sameCategory = null;
         foreach (P.Shape candidate in tree.Descendants<P.Shape>())
         {
             var ph = candidate.Descendants<P.PlaceholderShape>().FirstOrDefault();
             if (ph is null)
                 continue;
             string candidateIdx = Attr(ph, "idx") ?? "";
-            string candidateType = Attr(ph, "type") ?? "";
+            string candidateType = (Attr(ph, "type") ?? "obj").ToLowerInvariant();
             if (phIdx.Length > 0 && candidateIdx == phIdx)
                 return candidate;
-            if (byType is null && phType.Length > 0 && candidateType.Equals(phType, StringComparison.OrdinalIgnoreCase))
-                byType = candidate;
+            if (exactType is null && candidateType.Equals(wantedType, StringComparison.OrdinalIgnoreCase))
+            {
+                exactType = candidate;
+                continue;
+            }
+            if (sameCategory is null && IsTitlePlaceholder(candidateType) == wantedTitle && candidateType != "dt" && candidateType != "ftr" && candidateType != "hdr" && candidateType != "sldnum")
+                sameCategory = candidate;
         }
-        return byType;
+        return exactType ?? sameCategory;
     }
+
+    private static bool IsTitlePlaceholder(string type) => type is "title" or "ctrtitle";
 
     private static double PlaceholderFontSize(string phType)
     {

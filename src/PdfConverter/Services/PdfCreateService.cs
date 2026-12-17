@@ -98,11 +98,12 @@ public sealed class PdfLayout : IDisposable
     {
         "Arial", "Arial Black", "Calibri", "Calibri Light", "Times New Roman", "Segoe UI",
         "Georgia", "Verdana", "Consolas", "Courier New", "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC",
+        "楷体", "KaiTi", "仿宋", "FangSong",
     };
 
     private static readonly HashSet<string> CjkCapableFamilies = new(StringComparer.OrdinalIgnoreCase)
     {
-        "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC",
+        "DengXian", "等线", "SimHei", "黑体", "Noto Sans SC", "楷体", "KaiTi", "仿宋", "FangSong",
     };
 
     private static bool IsCjkCapableFamily(string? family) =>
